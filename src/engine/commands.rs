@@ -209,10 +209,52 @@ pub struct TextObject {
     /// The font size as drawn (points).
     pub size: f32,
     pub color: Rgb,
+    /// Where its baseline is (PDF page space, vertical).
+    pub baseline: f32,
+}
+
+impl TextObject {
+    /// Text objects in reading order split into lines: neighbours on the same baseline
+    /// are one line (the PDF may store a line in several pieces).
+    pub fn lines(objects: &[TextObject]) -> Vec<&[TextObject]> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        for i in 1..=objects.len() {
+            let split = i == objects.len() || {
+                let (a, b) = (&objects[i - 1], &objects[i]);
+                (a.baseline - b.baseline).abs() >= 0.3 * a.size.max(b.size)
+            };
+            if split {
+                out.push(&objects[start..i]);
+                start = i;
+            }
+        }
+        out
+    }
+
+    /// The text of a line's pieces (left to right), with a space where the gap
+    /// between two pieces is one.
+    pub fn line_text(line: &[TextObject]) -> String {
+        let mut out = String::new();
+        let mut prev: Option<&TextObject> = None;
+        for o in line {
+            if let Some(p) = prev
+                && !out.ends_with(char::is_whitespace)
+                && !o.text.starts_with(char::is_whitespace)
+                && o.rect.left - p.rect.right > 0.15 * o.size.max(p.size)
+            {
+                out.push(' ');
+            }
+            out.push_str(&o.text);
+            prev = Some(o);
+        }
+        out.trim().to_string()
+    }
 }
 
 /// A change to text on a page: to one line, or to the lines of a paragraph (their
-/// text objects, top to bottom, as `TextObjects` groups them).
+/// text objects in reading order, as `TextObjects` groups them; a line may be in
+/// several pieces).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextChange {
     pub objects: Vec<usize>,

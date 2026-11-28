@@ -39,7 +39,8 @@ Built with Rust, [egui](https://github.com/emilk/egui) and Google's
 - Editing existing text: click a line or paragraph, change it and see the result live in
   the PDF's own font (a matching standard font where that font lacks the characters);
   paragraphs re-wrap to their width, unchanged lines keep their breaks; drag text to move
-  it, change its size and colour, or delete it; undoable
+  it, change its size and colour, or delete it; undoable. Lines the PDF stores in pieces (a word
+  per piece, as many programs write them) are edited as whole lines; unchanged lines keep their pieces
 - Find and replace (Ctrl+H) across all pages
 
 - Form filling: text fields, checkboxes, radio buttons, combo and list boxes

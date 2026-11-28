@@ -93,6 +93,26 @@ unsafe fn font_size(lib: Lib, obj: FPDF_PAGEOBJECT) -> f32 {
     size
 }
 
+/// A text object as `TextObjects` lists it (`index` as given).
+unsafe fn describe(lib: Lib, obj: FPDF_PAGEOBJECT, text_page: FPDF_TEXTPAGE, index: usize) -> Option<TextObject> {
+    unsafe {
+        let rect = bounds(lib, obj)?;
+        let m = matrix(lib, obj);
+        let scale = (m.c * m.c + m.d * m.d).sqrt();
+        let size = font_size(lib, obj) * if scale > 0.0 { scale } else { 1.0 };
+        let (mut r, mut g, mut b, mut a) = (0, 0, 0, 255);
+        lib.FPDFPageObj_GetFillColor(obj, &mut r, &mut g, &mut b, &mut a);
+        Some(TextObject {
+            index,
+            text: text_of(lib, obj, text_page),
+            rect,
+            size,
+            color: [r as u8, g as u8, b as u8],
+            baseline: m.f,
+        })
+    }
+}
+
 fn union(a: Option<PdfBox>, b: PdfBox) -> PdfBox {
     match a {
         None => b,
@@ -132,27 +152,93 @@ pub(crate) struct LineInfo {
     pub upright: bool,
 }
 
+/// Groups pieces of text into lines and the lines into paragraphs (see
+/// `group_runs` and `group_lines`). Returns object indices, each paragraph in
+/// reading order (lines top to bottom, a line's pieces left to right); every piece
+/// is in one paragraph.
+pub(crate) fn group_paragraphs(pieces: &[LineInfo]) -> Vec<Vec<usize>> {
+    let runs = group_runs(pieces);
+    let lines: Vec<LineInfo> = runs
+        .iter()
+        .enumerate()
+        .map(|(r, run)| {
+            // The line's font: the one most of its width is in (a bold word does not
+            // make it a different line).
+            let mut widths: Vec<(&str, f32)> = Vec::new();
+            for &p in run {
+                let w = pieces[p].right - pieces[p].left;
+                match widths.iter_mut().find(|(f, _)| *f == pieces[p].font) {
+                    Some((_, total)) => *total += w,
+                    None => widths.push((&pieces[p].font, w)),
+                }
+            }
+            let font = widths.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map_or("", |(f, _)| f).to_string();
+            LineInfo {
+                index: r,
+                left: run.iter().map(|&p| pieces[p].left).fold(f32::MAX, f32::min),
+                right: run.iter().map(|&p| pieces[p].right).fold(f32::MIN, f32::max),
+                baseline: pieces[run[0]].baseline,
+                size: run.iter().map(|&p| pieces[p].size).fold(0.0, f32::max),
+                font,
+                upright: run.iter().all(|&p| pieces[p].upright),
+            }
+        })
+        .collect();
+    group_lines(&lines)
+        .into_iter()
+        .map(|g| g.into_iter().flat_map(|r| runs[r].iter().map(|&p| pieces[p].index)).collect())
+        .collect()
+}
+
+/// Pieces on the same baseline close to each other (closer than most column gaps)
+/// as lines: positions in `pieces`, each line left to right.
+fn group_runs(pieces: &[LineInfo]) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..pieces.len()).collect();
+    order.sort_by(|&a, &b| pieces[b].baseline.total_cmp(&pieces[a].baseline));
+    // Rows: pieces on one baseline.
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    for p in order {
+        let piece = &pieces[p];
+        match rows.last_mut() {
+            Some(row)
+                if piece.upright
+                    && pieces[row[0]].upright
+                    && (pieces[row[0]].baseline - piece.baseline).abs() < 0.3 * pieces[row[0]].size.max(piece.size) =>
+            {
+                row.push(p)
+            }
+            _ => rows.push(vec![p]),
+        }
+    }
+    let mut runs = Vec::new();
+    for mut row in rows {
+        row.sort_by(|&a, &b| pieces[a].left.total_cmp(&pieces[b].left));
+        let mut run: Vec<usize> = Vec::new();
+        let mut right = f32::MIN;
+        for p in row {
+            let size = pieces[p].size.max(run.last().map_or(0.0, |&q| pieces[q].size));
+            if !run.is_empty() && pieces[p].left - right > 0.8 * size {
+                runs.push(std::mem::take(&mut run));
+                right = f32::MIN;
+            }
+            right = right.max(pieces[p].right);
+            run.push(p);
+        }
+        runs.push(run);
+    }
+    runs
+}
+
 /// Groups lines into paragraphs: lines in the same font and size, starting at the
-/// same left edge (the first one may be indented), evenly spaced up to double spacing.
-/// Text that shares its baseline with other text (a line in several pieces) stays
-/// on its own. Returns object indices, top to bottom; every line is in one group.
-pub(crate) fn group_paragraphs(lines: &[LineInfo]) -> Vec<Vec<usize>> {
-    // Other text on the same baseline next to it (a column further on does not count).
-    let alone = |l: &LineInfo| {
-        l.upright
-            && !lines.iter().any(|o| {
-                o.index != l.index
-                    && (o.baseline - l.baseline).abs() < 0.3 * l.size.max(o.size)
-                    && o.left < l.right + 0.8 * l.size
-                    && o.right > l.left - 0.8 * l.size
-            })
-    };
+/// same left edge (the first one may be indented), evenly spaced up to double
+/// spacing. Returns the lines' `index`es, top to bottom; every line is in one group.
+fn group_lines(lines: &[LineInfo]) -> Vec<Vec<usize>> {
     let mut order: Vec<&LineInfo> = lines.iter().collect();
     order.sort_by(|a, b| b.baseline.total_cmp(&a.baseline).then(a.left.total_cmp(&b.left)));
     // Each group: its lines (top to bottom) and whether it can take more.
     let mut groups: Vec<(Vec<&LineInfo>, bool)> = Vec::new();
     for line in order {
-        let joinable = alone(line);
+        let joinable = line.upright;
         let fits = |g: &Vec<&LineInfo>| {
             let last = g[g.len() - 1];
             let gap = last.baseline - line.baseline;
@@ -354,23 +440,41 @@ impl Doc {
     pub fn replace_text(&self, find: &str, replace: &str, match_case: bool) -> Result<(usize, usize), String> {
         let (mut replaced, mut failed) = (0, 0);
         for index in 0..self.page_count() {
-            let Some(objects) = self.page(index).map(|p| p.text_objects().0) else { continue };
-            // Last first: a text replaced by nothing is removed, which moves the
-            // objects after it down by one.
-            for obj in objects.into_iter().rev() {
-                let (text, n) = replace_all(&obj.text, find, replace, match_case);
-                if n == 0 {
-                    continue;
-                }
-                let change = TextChange { objects: vec![obj.index], text: Some(text), ..Default::default() };
+            // Line by line in reading order. The page is read again after each
+            // change: removing pieces moves the objects after them.
+            let mut next = 0;
+            while let Some((objects, paragraphs)) = self.page(index).map(|p| p.text_objects()) {
+                let lines: Vec<Vec<TextObject>> = paragraphs
+                    .iter()
+                    .flat_map(|para| {
+                        let members: Vec<TextObject> =
+                            para.iter().filter_map(|i| objects.iter().find(|o| o.index == *i).cloned()).collect();
+                        TextObject::lines(&members).into_iter().map(|l| l.to_vec()).collect::<Vec<_>>()
+                    })
+                    .collect();
+                let found = lines.iter().enumerate().skip(next).find_map(|(k, line)| {
+                    let (text, n) = replace_all(&TextObject::line_text(line), find, replace, match_case);
+                    (n > 0).then_some((k, line, text, n))
+                });
+                let Some((k, line, text, n)) = found else { break };
+                let change = TextChange {
+                    objects: line.iter().map(|o| o.index).collect(),
+                    text: Some(text.clone()),
+                    ..Default::default()
+                };
                 match self.change_text(index, &change) {
                     Ok(_) => {
                         // Written right away: a failed change later on this page drops
                         // the page's unwritten changes.
                         self.page(index).ok_or(t("page not found"))?.generate()?;
                         replaced += n;
+                        // A line replaced by nothing is gone: the next one moves up.
+                        next = if text.trim().is_empty() { k } else { k + 1 };
                     }
-                    Err(_) => failed += n,
+                    Err(_) => {
+                        failed += n;
+                        next = k + 1;
+                    }
                 }
             }
         }
@@ -394,26 +498,21 @@ impl<'d> Page<'d> {
                 {
                     continue;
                 }
-                let text = text_of(lib, obj, tp.handle);
-                if text.trim().is_empty() {
+                let Some(o) = describe(lib, obj, tp.handle, i as usize) else { continue };
+                if o.text.trim().is_empty() {
                     continue;
                 }
-                let Some(rect) = bounds(lib, obj) else { continue };
                 let m = matrix(lib, obj);
-                let scale = (m.c * m.c + m.d * m.d).sqrt();
-                let size = font_size(lib, obj) * if scale > 0.0 { scale } else { 1.0 };
-                let (mut cr, mut cg, mut cb, mut ca) = (0, 0, 0, 255);
-                lib.FPDFPageObj_GetFillColor(obj, &mut cr, &mut cg, &mut cb, &mut ca);
                 lines.push(LineInfo {
-                    index: i as usize,
-                    left: rect.left,
-                    right: rect.right,
-                    baseline: m.f,
-                    size,
+                    index: o.index,
+                    left: o.rect.left,
+                    right: o.rect.right,
+                    baseline: o.baseline,
+                    size: o.size,
                     font: font_name(lib, lib.FPDFTextObj_GetFont(obj)),
                     upright: m.a > 0.0 && m.d > 0.0 && m.b.abs() < 1e-3 * m.a && m.c.abs() < 1e-3 * m.d,
                 });
-                out.push(TextObject { index: i as usize, text, rect, size, color: [cr as u8, cg as u8, cb as u8] });
+                out.push(o);
             }
         }
         (out, group_paragraphs(&lines))
@@ -501,8 +600,19 @@ impl<'d> Page<'d> {
         let mut current = objs.clone();
         if let Some(text) = &change.text {
             let tp = self.text_page().ok_or(t("could not render the page"))?;
-            let old: Vec<String> = objs.iter().map(|&o| unsafe { text_of(lib, o, tp.handle) }).collect();
+            let infos: Vec<TextObject> = objs
+                .iter()
+                .enumerate()
+                .map(|(i, &o)| unsafe { describe(lib, o, tp.handle, i) })
+                .collect::<Option<_>>()
+                .ok_or(t("the text was not found on the page"))?;
             drop(tp);
+            // The lines as stored: their pieces (left to right) and their text.
+            let line_infos = TextObject::lines(&infos);
+            let pieces: Vec<Vec<FPDF_PAGEOBJECT>> =
+                line_infos.iter().map(|l| l.iter().map(|o| objs[o.index]).collect()).collect();
+            let old: Vec<String> = line_infos.iter().map(|l| TextObject::line_text(l)).collect();
+            let carriers: Vec<FPDF_PAGEOBJECT> = pieces.iter().map(|p| p[0]).collect();
             let font = unsafe {
                 let own = lib.FPDFTextObj_GetFont(first);
                 if standard { lib.FPDFText_LoadStandardFont(self.doc.handle, standard_font_for(lib, own)) } else { own }
@@ -526,43 +636,52 @@ impl<'d> Page<'d> {
                     w
                 }
             };
-            let width = (objs.len() > 1).then(|| {
-                objs.iter().filter_map(|&o| unsafe { bounds(lib, o) }).map(|b| b.right - b.left).fold(0.0, f32::max)
-                    / scale_x
+            let width = (line_infos.len() > 1).then(|| {
+                line_infos.iter().map(|l| l[l.len() - 1].rect.right - l[0].rect.left).fold(0.0, f32::max) / scale_x
                     * 1.02
             });
             let lines = layout_lines(&old, text, width, &measure);
-            let matrices: Vec<FS_MATRIX> = objs.iter().map(|&o| unsafe { matrix(lib, o) }).collect();
-            let spacing = if objs.len() > 1 {
-                (matrices[0].f - matrices[matrices.len() - 1].f) / (objs.len() - 1) as f32
-            } else {
-                1.2 * raw_size * scale_y
-            };
+            let n = carriers.len();
+            let matrices: Vec<FS_MATRIX> = carriers.iter().map(|&o| unsafe { matrix(lib, o) }).collect();
+            let spacing =
+                if n > 1 { (matrices[0].f - matrices[n - 1].f) / (n - 1) as f32 } else { 1.2 * raw_size * scale_y };
             let mut placed: Vec<(FPDF_PAGEOBJECT, &str)> = Vec::new();
             let mut remove: Vec<FPDF_PAGEOBJECT> = Vec::new();
+            let mut kept: Vec<FPDF_PAGEOBJECT> = Vec::new();
             let mut after = first;
             for (i, line) in lines.iter().enumerate() {
-                let own = objs.get(i).copied();
+                let own = pieces.get(i);
+                // A line that stays as it was keeps its pieces (and their fonts).
+                if let Some(p) = own
+                    && old[i] == *line
+                {
+                    kept.extend(p);
+                    after = p[p.len() - 1];
+                    continue;
+                }
                 if line.is_empty() {
-                    remove.extend(own);
+                    remove.extend(own.into_iter().flatten());
                     continue;
                 }
                 let obj = match own {
-                    Some(o) if !standard => o,
+                    Some(p) if !standard => {
+                        remove.extend(&p[1..]);
+                        p[0]
+                    }
                     _ => {
-                        let like = objs[i.min(objs.len() - 1)];
-                        let mut m = matrices[i.min(objs.len() - 1)];
-                        if i >= objs.len() {
-                            m.f -= spacing * (i + 1 - objs.len()) as f32;
+                        let like = carriers[i.min(n - 1)];
+                        let mut m = matrices[i.min(n - 1)];
+                        if i >= n {
+                            m.f -= spacing * (i + 1 - n) as f32;
                         }
                         let new = unsafe { self.new_text_object(font, raw_size, like, &m) };
                         if new.is_null() {
                             return Ok(Applied::NeedsStandardFont);
                         }
                         let at = match own {
-                            Some(o) => {
-                                remove.push(o);
-                                self.index_of(o)
+                            Some(p) => {
+                                remove.extend(p);
+                                self.index_of(p[0])
                             }
                             None => self.index_of(after).map(|i| i + 1),
                         };
@@ -574,7 +693,7 @@ impl<'d> Page<'d> {
                 placed.push((obj, line));
                 after = obj;
             }
-            remove.extend(objs.iter().skip(lines.len()).copied());
+            remove.extend(pieces.iter().skip(lines.len()).flatten());
             for &o in &remove {
                 self.remove(o);
             }
@@ -586,7 +705,7 @@ impl<'d> Page<'d> {
                     return Ok(Applied::NeedsStandardFont);
                 }
             }
-            current = placed.into_iter().map(|(o, _)| o).collect();
+            current = kept.into_iter().chain(placed.into_iter().map(|(o, _)| o)).collect();
         }
         if change.delete {
             for &o in &current {
@@ -695,12 +814,25 @@ mod tests {
     }
 
     #[test]
-    fn a_line_in_pieces_is_not_grouped() {
-        let mut lines = vec![line(0, 72.0, 720.0, 10.0), line(1, 72.0, 708.0, 10.0), line(2, 72.0, 696.0, 10.0)];
-        lines[1].right = 120.0;
-        lines.push(LineInfo { index: 3, left: 125.0, right: 200.0, ..line(3, 0.0, 708.0, 10.0) });
-        let groups = group_paragraphs(&lines);
-        assert!(groups.contains(&vec![1]) && groups.contains(&vec![3]), "{groups:?}");
+    fn pieces_of_a_line_join_and_columns_stay_apart() {
+        let piece = |index: usize, left: f32, right: f32, baseline: f32| LineInfo {
+            index,
+            left,
+            right,
+            baseline,
+            size: 10.0,
+            font: "Helvetica".into(),
+            upright: true,
+        };
+        let lines = vec![
+            piece(0, 72.0, 100.0, 720.0),
+            piece(1, 103.0, 140.0, 720.0), // a space after the first piece
+            piece(2, 140.0, 160.0, 720.2), // touching, a slightly different baseline
+            piece(3, 320.0, 400.0, 720.0), // the next column
+            piece(4, 72.0, 150.0, 708.0),
+            piece(5, 320.0, 400.0, 708.0),
+        ];
+        assert_eq!(group_paragraphs(&lines), vec![vec![0, 1, 2, 4], vec![3, 5]]);
     }
 
     fn chars(s: &str) -> f32 {
