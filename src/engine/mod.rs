@@ -16,6 +16,8 @@ pub mod rich;
 pub mod shapes;
 pub mod sign;
 pub mod signatures;
+mod subset;
+mod system_fonts;
 pub mod textbox;
 pub mod trust;
 mod worker;
@@ -2494,6 +2496,60 @@ mod tests {
         engine.send(Request::Undo { doc: 1 });
         let _ = pages_changed(&engine);
         assert_eq!(pieces_paragraph(&engine, 1).0.len(), 16);
+    }
+
+    #[test]
+    fn characters_the_pdf_font_lacks_come_from_an_embedded_subset() {
+        let (_serial, engine) = start();
+        open(&engine, 1, sample());
+        let heading = text_objects(&engine, 1).into_iter().find(|o| o.text == "Page 1").unwrap();
+        // Helvetica as the sample uses it (and the standard fonts) cannot write these.
+        let text = "Zażółć gęślą jaźń, Ωμέγα, Привет";
+        edit_and_wait(&engine, 1, edit(heading.index, text));
+        assert!(text_objects(&engine, 1).iter().any(|o| o.text == text));
+        let path = std::env::temp_dir().join(format!("magic-pdf-subset-{}.pdf", std::process::id()));
+        engine.send(Request::Save { doc: 1, path: path.clone() });
+        recv_until(&engine, |r| matches!(r, Response::Saved { .. }).then_some(()));
+        // Compared with the file saved before the change, by the same means.
+        engine.send(Request::Undo { doc: 1 });
+        let _ = pages_changed(&engine);
+        let before = save_bytes(&engine, 1, "before-subset").len() as i64;
+        let grown = std::fs::metadata(&path).unwrap().len() as i64 - before;
+        eprintln!("GROWN {grown}");
+        assert!(grown < 80_000, "the font is embedded as a subset: {grown} bytes more");
+        open(&engine, 2, path.clone());
+        assert!(text_objects(&engine, 2).iter().any(|o| o.text == text), "saved and read back");
+        std::fs::remove_file(path).ok();
+    }
+
+    fn save_bytes(engine: &Engine, doc: DocId, name: &str) -> Vec<u8> {
+        let path = std::env::temp_dir().join(format!("magic-pdf-{name}-{}.pdf", std::process::id()));
+        engine.send(Request::Save { doc, path: path.clone() });
+        recv_until(engine, |r| matches!(r, Response::Saved { .. }).then_some(()));
+        let data = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).ok();
+        data
+    }
+
+    #[test]
+    fn fonts_loaded_for_a_cancelled_preview_are_not_saved() {
+        let (_serial, engine) = start();
+        open(&engine, 1, sample());
+        let heading = text_objects(&engine, 1).into_iter().find(|o| o.text == "Page 1").unwrap();
+        let rect = PdfBox { left: 300.0, bottom: 300.0, right: 400.0, top: 400.0 };
+        engine.send(Request::AddAnnot { doc: 1, page: 0, annot: square(rect, [0, 0, 255]) });
+        let _ = annots(&engine, 1);
+        let plain = save_bytes(&engine, 1, "no-preview");
+        let change = edit(heading.index, "Zażółć");
+        engine.send(Request::PreviewText { doc: 1, page: 0, change, width_px: 800, rotation: Rotation::R0 });
+        let preview = recv_until(&engine, |r| match r {
+            Response::TextPreview { preview, .. } => Some(preview),
+            _ => None,
+        });
+        assert!(preview.is_ok());
+        let after = save_bytes(&engine, 1, "previewed");
+        let fonts = |d: &[u8]| d.windows(9).filter(|w| w == b"FontFile2").count();
+        assert_eq!(fonts(&after), fonts(&plain), "no font from the preview");
     }
 
     fn object_text(engine: &Engine, doc: DocId) -> String {

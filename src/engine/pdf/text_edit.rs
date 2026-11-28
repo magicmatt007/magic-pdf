@@ -29,20 +29,7 @@ pub(crate) fn in_win_ansi(c: char) -> bool {
 /// The standard font closest to `font`: Times for serif fonts, Courier for
 /// monospaced ones, else Helvetica; bold and italic as the font is.
 unsafe fn standard_font_for(lib: Lib, font: FPDF_FONT) -> &'static str {
-    let (mut serif, mut mono, mut bold, mut italic) = (false, false, false, false);
-    if !font.is_null() {
-        unsafe {
-            let name = font_name(lib, font).to_lowercase();
-            // Flags (PDF 1.7, 9.8.2): FixedPitch 1, Serif 2, Italic 64.
-            let flags = lib.FPDFFont_GetFlags(font);
-            mono = flags & 1 != 0 || name.contains("courier") || name.contains("mono");
-            serif = flags & 2 != 0 || name.contains("times") || name.contains("serif") && !name.contains("sans");
-            let mut angle = 0;
-            let has_angle = lib.is_true(lib.FPDFFont_GetItalicAngle(font, &mut angle));
-            italic = flags & 64 != 0 || has_angle && angle != 0 || name.contains("italic") || name.contains("oblique");
-            bold = lib.FPDFFont_GetWeight(font) >= 600 || name.contains("bold");
-        }
-    }
+    let (mono, serif, bold, italic) = unsafe { traits(lib, font) };
     match (mono, serif, bold, italic) {
         (true, _, false, false) => "Courier",
         (true, _, true, false) => "Courier-Bold",
@@ -57,6 +44,25 @@ unsafe fn standard_font_for(lib: Lib, font: FPDF_FONT) -> &'static str {
         (false, false, false, true) => "Helvetica-Oblique",
         (false, false, true, true) => "Helvetica-BoldOblique",
     }
+}
+
+/// Whether `font` is monospaced, serif, bold and italic (from its flags and name).
+unsafe fn traits(lib: Lib, font: FPDF_FONT) -> (bool, bool, bool, bool) {
+    let (mut serif, mut mono, mut bold, mut italic) = (false, false, false, false);
+    if !font.is_null() {
+        unsafe {
+            let name = font_name(lib, font).to_lowercase();
+            // Flags (PDF 1.7, 9.8.2): FixedPitch 1, Serif 2, Italic 64.
+            let flags = lib.FPDFFont_GetFlags(font);
+            mono = flags & 1 != 0 || name.contains("courier") || name.contains("mono");
+            serif = flags & 2 != 0 || name.contains("times") || name.contains("serif") && !name.contains("sans");
+            let mut angle = 0;
+            let has_angle = lib.is_true(lib.FPDFFont_GetItalicAngle(font, &mut angle));
+            italic = flags & 64 != 0 || has_angle && angle != 0 || name.contains("italic") || name.contains("oblique");
+            bold = lib.FPDFFont_GetWeight(font) >= 600 || name.contains("bold");
+        }
+    }
+    (mono, serif, bold, italic)
 }
 
 unsafe fn font_name(lib: Lib, font: FPDF_FONT) -> String {
@@ -134,8 +140,24 @@ pub struct TextChanged {
 
 enum Applied {
     Done(Option<PdfBox>),
-    /// The text's own font cannot write the new text.
-    NeedsStandardFont,
+    /// The font cannot write the new text.
+    NeedsOtherFont,
+}
+
+/// The font changed text is written in.
+#[derive(Clone, Copy)]
+enum FontChoice {
+    /// The text's own font (lines keep their objects).
+    Own,
+    /// Another font loaded into the document (lines get new objects in it).
+    Other(FPDF_FONT),
+}
+
+/// The characters loaded with an embedded font: the ones needed and the printable
+/// ASCII ones (so typing plain text does not load it again). A subset loaded again
+/// for new characters leaves the earlier one unused; saving leaves it out.
+fn with_ascii(needed: &std::collections::BTreeSet<char>) -> impl Iterator<Item = char> + '_ {
+    (' '..='~').chain(needed.iter().copied())
 }
 
 /// What paragraph grouping needs to know about a line of text.
@@ -397,40 +419,117 @@ impl Doc {
         }
     }
 
+    /// A font loaded into the document for writing `text`: face `index` of `data`
+    /// (known as `key`) cut down to the characters needed (see `with_ascii`). None
+    /// if it lacks some of the characters or may not be embedded.
+    fn edit_font(&self, key: &str, data: &[u8], index: u32, text: &str) -> Option<FPDF_FONT> {
+        use std::collections::BTreeSet;
+        const FPDF_FONT_TRUETYPE: c_int = 2;
+        let needed: BTreeSet<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+        if let Some((font, has)) = self.edit_fonts.borrow().get(key)
+            && needed.is_subset(has)
+        {
+            return Some(*font);
+        }
+        if super::super::subset::covered(data, index, needed.iter().copied()).len() < needed.len() {
+            return None;
+        }
+        let mut chars: BTreeSet<char> =
+            self.edit_fonts.borrow().get(key).map(|(_, has)| has.clone()).unwrap_or_default();
+        chars.extend(super::super::subset::covered(data, index, with_ascii(&needed)));
+        let bytes = super::super::subset::subset(data, index, &chars).ok()?;
+        let font =
+            unsafe { self.lib.FPDFText_LoadFont(self.handle, bytes.as_ptr(), bytes.len() as _, FPDF_FONT_TRUETYPE, 1) };
+        if font.is_null() {
+            return None;
+        }
+        if let Some((old, _)) = self.edit_fonts.borrow_mut().insert(key.to_string(), (font, chars)) {
+            unsafe { self.lib.FPDFFont_Close(old) };
+        }
+        Some(font)
+    }
+
+    /// The fonts to try, in order, when the text's own font cannot write `text`: for
+    /// a standard-looking font and text the standard fonts can write, the standard
+    /// font (nothing to embed); the installed font of the same family; the standard
+    /// font; Noto Sans (included with magic-pdf).
+    fn fallback_fonts(&self, own: FPDF_FONT, text: &str) -> Vec<FPDF_FONT> {
+        let lib = self.lib;
+        let name = unsafe { font_name(lib, own) };
+        let (_, _, bold, italic) = unsafe { traits(lib, own) };
+        let win_ansi = text.chars().all(|c| c.is_whitespace() || in_win_ansi(c));
+        let standard = || {
+            win_ansi
+                .then(|| unsafe { lib.FPDFText_LoadStandardFont(self.handle, standard_font_for(lib, own)) })
+                .filter(|f| !f.is_null())
+        };
+        let installed = || {
+            let found = super::super::system_fonts::find(&name, bold, italic)?;
+            let key = format!("{}#{}", found.path.display(), found.index);
+            if let Some((font, has)) = self.edit_fonts.borrow().get(&key)
+                && text.chars().filter(|c| !c.is_whitespace()).all(|c| has.contains(&c))
+            {
+                return Some(*font);
+            }
+            let data = std::fs::read(&found.path).ok()?;
+            self.edit_font(&key, &data, found.index, text)
+        };
+        let noto = || {
+            let data = match (bold, italic) {
+                (false, false) => crate::fonts::REGULAR,
+                (true, false) => crate::fonts::BOLD,
+                (false, true) => crate::fonts::ITALIC,
+                (true, true) => crate::fonts::BOLD_ITALIC,
+            };
+            self.edit_font(&format!("noto-{bold}-{italic}"), data, 0, text)
+        };
+        let standard_like = !super::super::system_fonts::standard_alternatives(&name).is_empty();
+        let mut fonts = Vec::new();
+        if standard_like {
+            fonts.extend(standard());
+        }
+        fonts.extend(installed());
+        if !standard_like {
+            fonts.extend(standard());
+        }
+        fonts.extend(noto());
+        fonts
+    }
+
     /// Applies `change` to page `index` without writing the page's content (see the
-    /// module documentation). Uses the closest standard font where the text's own
-    /// font cannot write the new text.
+    /// module documentation). Where the text's own font cannot write the new text,
+    /// uses another (see `fallback_fonts`).
     pub fn change_text(&self, index: usize, change: &TextChange) -> Result<TextChanged, String> {
         let cannot = || t("some of these characters cannot be written in this text's font").to_string();
         let before = self.page(index).ok_or(t("page not found"))?.objects_bounds(&change.objects)?;
-        let first = self.page(index).ok_or(t("page not found"))?.apply_change(change, false);
-        match first {
-            Ok(Applied::Done(after)) => Ok(TextChanged { before, after }),
-            Ok(Applied::NeedsStandardFont) => {
-                self.discard_page(index);
-                let writable =
-                    change.text.as_deref().unwrap_or("").chars().all(|c| c.is_whitespace() || in_win_ansi(c));
-                if !writable {
-                    return Err(cannot());
-                }
-                let page = self.page(index).ok_or(t("page not found"))?;
-                match page.apply_change(change, true) {
-                    Ok(Applied::Done(after)) => Ok(TextChanged { before, after }),
-                    Ok(Applied::NeedsStandardFont) => {
-                        self.discard_page(index);
-                        Err(cannot())
-                    }
-                    Err(e) => {
-                        self.discard_page(index);
-                        Err(e)
+        let own = {
+            let page = self.page(index).ok_or(t("page not found"))?;
+            let first = page.text_object(*change.objects.first().ok_or(t("the text was not found on the page"))?)?;
+            unsafe { self.lib.FPDFTextObj_GetFont(first) }
+        };
+        let mut choices = vec![FontChoice::Own];
+        let mut fallbacks_added = false;
+        let mut i = 0;
+        while i < choices.len() {
+            let page = self.page(index).ok_or(t("page not found"))?;
+            match page.apply_change(change, choices[i]) {
+                Ok(Applied::Done(after)) => return Ok(TextChanged { before, after }),
+                Ok(Applied::NeedsOtherFont) => {
+                    self.discard_page(index);
+                    if !fallbacks_added {
+                        fallbacks_added = true;
+                        let text = change.text.as_deref().unwrap_or("");
+                        choices.extend(self.fallback_fonts(own, text).into_iter().map(FontChoice::Other));
                     }
                 }
+                Err(e) => {
+                    self.discard_page(index);
+                    return Err(e);
+                }
             }
-            Err(e) => {
-                self.discard_page(index);
-                Err(e)
-            }
+            i += 1;
         }
+        Err(cannot())
     }
 
     /// Replaces `find` with `replace` in every text object of the document and writes
@@ -588,7 +687,7 @@ impl<'d> Page<'d> {
         }
     }
 
-    fn apply_change(&self, change: &TextChange, standard: bool) -> Result<Applied, String> {
+    fn apply_change(&self, change: &TextChange, choice: FontChoice) -> Result<Applied, String> {
         let lib = self.lib();
         let objs = change.objects.iter().map(|&i| self.text_object(i)).collect::<Result<Vec<_>, _>>()?;
         let Some(&first) = objs.first() else { return Err(t("the text was not found on the page").into()) };
@@ -613,12 +712,12 @@ impl<'d> Page<'d> {
                 line_infos.iter().map(|l| l.iter().map(|o| objs[o.index]).collect()).collect();
             let old: Vec<String> = line_infos.iter().map(|l| TextObject::line_text(l)).collect();
             let carriers: Vec<FPDF_PAGEOBJECT> = pieces.iter().map(|p| p[0]).collect();
-            let font = unsafe {
-                let own = lib.FPDFTextObj_GetFont(first);
-                if standard { lib.FPDFText_LoadStandardFont(self.doc.handle, standard_font_for(lib, own)) } else { own }
+            let (font, own_font) = match choice {
+                FontChoice::Own => (unsafe { lib.FPDFTextObj_GetFont(first) }, true),
+                FontChoice::Other(f) => (f, false),
             };
             if font.is_null() {
-                return Ok(Applied::NeedsStandardFont);
+                return Ok(Applied::NeedsOtherFont);
             }
             let scale_x = (m0.a * m0.a + m0.b * m0.b).sqrt().max(1e-6);
             let measure = |s: &str| -> f32 {
@@ -664,7 +763,7 @@ impl<'d> Page<'d> {
                     continue;
                 }
                 let obj = match own {
-                    Some(p) if !standard => {
+                    Some(p) if own_font => {
                         remove.extend(&p[1..]);
                         p[0]
                     }
@@ -676,7 +775,7 @@ impl<'d> Page<'d> {
                         }
                         let new = unsafe { self.new_text_object(font, raw_size, like, &m) };
                         if new.is_null() {
-                            return Ok(Applied::NeedsStandardFont);
+                            return Ok(Applied::NeedsOtherFont);
                         }
                         let at = match own {
                             Some(p) => {
@@ -697,13 +796,11 @@ impl<'d> Page<'d> {
             for &o in &remove {
                 self.remove(o);
             }
-            if !standard {
-                // The font shows the new text only if reading it back gives it.
-                let tp = self.text_page().ok_or(t("could not render the page"))?;
-                let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-                if placed.iter().any(|(o, line)| squash(&unsafe { text_of(lib, *o, tp.handle) }) != squash(line)) {
-                    return Ok(Applied::NeedsStandardFont);
-                }
+            // The font shows the new text only if reading it back gives it.
+            let tp = self.text_page().ok_or(t("could not render the page"))?;
+            let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            if placed.iter().any(|(o, line)| squash(&unsafe { text_of(lib, *o, tp.handle) }) != squash(line)) {
+                return Ok(Applied::NeedsOtherFont);
             }
             current = kept.into_iter().chain(placed.into_iter().map(|(o, _)| o)).collect();
         }

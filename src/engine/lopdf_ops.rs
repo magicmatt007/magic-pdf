@@ -166,6 +166,16 @@ fn add_items(
     (ids[0], ids[ids.len() - 1], visible)
 }
 
+/// The document without objects nothing refers to (fonts loaded for a text preview
+/// that was not kept).
+pub fn prune(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut doc = load(bytes)?;
+    if doc.prune_objects().is_empty() {
+        return Ok(bytes.to_vec());
+    }
+    save(&mut doc, false)
+}
+
 /// Lossless size reduction: compresses uncompressed streams, drops unused objects and
 /// packs objects into compressed object streams. XMP metadata stays uncompressed
 /// (PDF/A, e.g. e-invoices, requires that).

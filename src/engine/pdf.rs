@@ -101,6 +101,9 @@ pub struct Doc {
     form: FPDF_FORMHANDLE,
     /// Loaded pages, least recently used first.
     pages: RefCell<Vec<(usize, FPDF_PAGE)>>,
+    /// Fonts loaded for editing text, by source: the handle and the characters the
+    /// loaded subset has.
+    edit_fonts: RefCell<std::collections::HashMap<String, (FPDF_FONT, std::collections::BTreeSet<char>)>>,
     // Must outlive the form handle and the document respectively.
     env: Box<FormEnv>,
     _data: Vec<u8>,
@@ -111,6 +114,9 @@ impl Drop for Doc {
         unsafe {
             for (_, page) in self.pages.borrow_mut().drain(..) {
                 self.close_page(page);
+            }
+            for (_, (font, _)) in self.edit_fonts.borrow_mut().drain() {
+                self.lib.FPDFFont_Close(font);
             }
             if !self.form.is_null() {
                 self.lib.FPDFDOC_ExitFormFillEnvironment(self.form);
@@ -319,7 +325,7 @@ impl Doc {
                 lib.FPDF_SetFormFieldHighlightAlpha(form, 90);
             }
         }
-        Ok(Doc { lib, handle, form, pages: RefCell::new(Vec::new()), env, _data: data })
+        Ok(Doc { lib, handle, form, pages: RefCell::new(Vec::new()), edit_fonts: Default::default(), env, _data: data })
     }
 
     pub fn page_count(&self) -> usize {
@@ -461,6 +467,7 @@ impl Doc {
             handle,
             form: ptr::null_mut(),
             pages: RefCell::new(Vec::new()),
+            edit_fonts: Default::default(),
             env: Box::new(FormEnv { info, invalidated: RefCell::new(Vec::new()), changed: Cell::new(false) }),
             _data: Vec::new(),
         })
