@@ -539,25 +539,31 @@ impl Doc {
     pub fn replace_text(&self, find: &str, replace: &str, match_case: bool) -> Result<(usize, usize), String> {
         let (mut replaced, mut failed) = (0, 0);
         for index in 0..self.page_count() {
-            // Line by line in reading order. The page is read again after each
-            // change: removing pieces moves the objects after them.
-            let mut next = 0;
-            while let Some((objects, paragraphs)) = self.page(index).map(|p| p.text_objects()) {
-                let lines: Vec<Vec<TextObject>> = paragraphs
-                    .iter()
-                    .flat_map(|para| {
-                        let members: Vec<TextObject> =
-                            para.iter().filter_map(|i| objects.iter().find(|o| o.index == *i).cloned()).collect();
-                        TextObject::lines(&members).into_iter().map(|l| l.to_vec()).collect::<Vec<_>>()
-                    })
-                    .collect();
-                let found = lines.iter().enumerate().skip(next).find_map(|(k, line)| {
-                    let (text, n) = replace_all(&TextObject::line_text(line), find, replace, match_case);
-                    (n > 0).then_some((k, line, text, n))
-                });
-                let Some((k, line, text, n)) = found else { break };
+            let Some((objects, paragraphs)) = self.page(index).map(|p| p.text_objects()) else { continue };
+            let lines: Vec<Vec<TextObject>> = paragraphs
+                .iter()
+                .flat_map(|para| {
+                    let members: Vec<TextObject> =
+                        para.iter().filter_map(|i| objects.iter().find(|o| o.index == *i).cloned()).collect();
+                    TextObject::lines(&members).into_iter().map(|l| l.to_vec()).collect::<Vec<_>>()
+                })
+                .collect();
+            // Objects removed so far on this page (indices as read): a changed line
+            // keeps its first piece, so the objects after a removed one move down.
+            let mut removed: Vec<usize> = Vec::new();
+            for line in lines {
+                let old = TextObject::line_text(&line);
+                let (text, n) = replace_all(&old, find, replace, match_case);
+                if n == 0 {
+                    continue;
+                }
+                if text == old {
+                    replaced += n;
+                    continue;
+                }
+                let now = |i: usize| i - removed.iter().filter(|&&r| r < i).count();
                 let change = TextChange {
-                    objects: line.iter().map(|o| o.index).collect(),
+                    objects: line.iter().map(|o| now(o.index)).collect(),
                     text: Some(text.clone()),
                     ..Default::default()
                 };
@@ -567,13 +573,10 @@ impl Doc {
                         // the page's unwritten changes.
                         self.page(index).ok_or(t("page not found"))?.generate()?;
                         replaced += n;
-                        // A line replaced by nothing is gone: the next one moves up.
-                        next = if text.trim().is_empty() { k } else { k + 1 };
+                        let gone = if text.trim().is_empty() { 0 } else { 1 };
+                        removed.extend(line[gone..].iter().map(|o| o.index));
                     }
-                    Err(_) => {
-                        failed += n;
-                        next = k + 1;
-                    }
+                    Err(_) => failed += n,
                 }
             }
         }

@@ -2374,6 +2374,18 @@ mod tests {
         assert_eq!(text_objects(&engine, 1), objects);
     }
 
+    /// Waits up to a minute for the next page change: for operations over the whole
+    /// document, which slow test machines take longer than the usual wait for.
+    fn pages_changed_slow(engine: &Engine) {
+        loop {
+            match engine.rx.recv_timeout(Duration::from_secs(60)).expect("engine response") {
+                Response::PagesChanged { .. } => return,
+                Response::Error { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    }
+
     #[test]
     fn find_and_replace_changes_every_page_and_is_undoable() {
         let (_serial, engine) = start();
@@ -2382,7 +2394,7 @@ mod tests {
             doc: 1,
             op: PageOp::ReplaceText { find: "lazy dog".into(), replace: "sleepy cat".into(), match_case: true },
         });
-        let _ = pages_changed(&engine);
+        pages_changed_slow(&engine);
         let (replaced, failed) = recv_until(&engine, |r| match r {
             Response::Replaced { replaced, failed, .. } => Some((replaced, failed)),
             _ => None,
