@@ -587,6 +587,7 @@ pub static TEXTS: &[(&str, &str)] = &[
         "Text bearbeiten: auf einen Text der Seite klicken, ändern, Enter drücken",
     ),
     ("the text was not found on the page", "der Text wurde auf der Seite nicht gefunden"),
+    ("the font cannot be embedded", "die Schrift kann nicht eingebettet werden"),
     (
         "some of these characters cannot be written in this text's font",
         "einige dieser Zeichen können in der Schrift dieses Textes nicht geschrieben werden",

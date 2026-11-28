@@ -29,20 +29,7 @@ pub(crate) fn in_win_ansi(c: char) -> bool {
 /// The standard font closest to `font`: Times for serif fonts, Courier for
 /// monospaced ones, else Helvetica; bold and italic as the font is.
 unsafe fn standard_font_for(lib: Lib, font: FPDF_FONT) -> &'static str {
-    let (mut serif, mut mono, mut bold, mut italic) = (false, false, false, false);
-    if !font.is_null() {
-        unsafe {
-            let name = font_name(lib, font).to_lowercase();
-            // Flags (PDF 1.7, 9.8.2): FixedPitch 1, Serif 2, Italic 64.
-            let flags = lib.FPDFFont_GetFlags(font);
-            mono = flags & 1 != 0 || name.contains("courier") || name.contains("mono");
-            serif = flags & 2 != 0 || name.contains("times") || name.contains("serif") && !name.contains("sans");
-            let mut angle = 0;
-            let has_angle = lib.is_true(lib.FPDFFont_GetItalicAngle(font, &mut angle));
-            italic = flags & 64 != 0 || has_angle && angle != 0 || name.contains("italic") || name.contains("oblique");
-            bold = lib.FPDFFont_GetWeight(font) >= 600 || name.contains("bold");
-        }
-    }
+    let (mono, serif, bold, italic) = unsafe { traits(lib, font) };
     match (mono, serif, bold, italic) {
         (true, _, false, false) => "Courier",
         (true, _, true, false) => "Courier-Bold",
@@ -57,6 +44,25 @@ unsafe fn standard_font_for(lib: Lib, font: FPDF_FONT) -> &'static str {
         (false, false, false, true) => "Helvetica-Oblique",
         (false, false, true, true) => "Helvetica-BoldOblique",
     }
+}
+
+/// Whether `font` is monospaced, serif, bold and italic (from its flags and name).
+unsafe fn traits(lib: Lib, font: FPDF_FONT) -> (bool, bool, bool, bool) {
+    let (mut serif, mut mono, mut bold, mut italic) = (false, false, false, false);
+    if !font.is_null() {
+        unsafe {
+            let name = font_name(lib, font).to_lowercase();
+            // Flags (PDF 1.7, 9.8.2): FixedPitch 1, Serif 2, Italic 64.
+            let flags = lib.FPDFFont_GetFlags(font);
+            mono = flags & 1 != 0 || name.contains("courier") || name.contains("mono");
+            serif = flags & 2 != 0 || name.contains("times") || name.contains("serif") && !name.contains("sans");
+            let mut angle = 0;
+            let has_angle = lib.is_true(lib.FPDFFont_GetItalicAngle(font, &mut angle));
+            italic = flags & 64 != 0 || has_angle && angle != 0 || name.contains("italic") || name.contains("oblique");
+            bold = lib.FPDFFont_GetWeight(font) >= 600 || name.contains("bold");
+        }
+    }
+    (mono, serif, bold, italic)
 }
 
 unsafe fn font_name(lib: Lib, font: FPDF_FONT) -> String {
@@ -93,6 +99,26 @@ unsafe fn font_size(lib: Lib, obj: FPDF_PAGEOBJECT) -> f32 {
     size
 }
 
+/// A text object as `TextObjects` lists it (`index` as given).
+unsafe fn describe(lib: Lib, obj: FPDF_PAGEOBJECT, text_page: FPDF_TEXTPAGE, index: usize) -> Option<TextObject> {
+    unsafe {
+        let rect = bounds(lib, obj)?;
+        let m = matrix(lib, obj);
+        let scale = (m.c * m.c + m.d * m.d).sqrt();
+        let size = font_size(lib, obj) * if scale > 0.0 { scale } else { 1.0 };
+        let (mut r, mut g, mut b, mut a) = (0, 0, 0, 255);
+        lib.FPDFPageObj_GetFillColor(obj, &mut r, &mut g, &mut b, &mut a);
+        Some(TextObject {
+            index,
+            text: text_of(lib, obj, text_page),
+            rect,
+            size,
+            color: [r as u8, g as u8, b as u8],
+            baseline: m.f,
+        })
+    }
+}
+
 fn union(a: Option<PdfBox>, b: PdfBox) -> PdfBox {
     match a {
         None => b,
@@ -114,8 +140,24 @@ pub struct TextChanged {
 
 enum Applied {
     Done(Option<PdfBox>),
-    /// The text's own font cannot write the new text.
-    NeedsStandardFont,
+    /// The font cannot write the new text.
+    NeedsOtherFont,
+}
+
+/// The font changed text is written in.
+#[derive(Clone, Copy)]
+enum FontChoice {
+    /// The text's own font (lines keep their objects).
+    Own,
+    /// Another font loaded into the document (lines get new objects in it).
+    Other(FPDF_FONT),
+}
+
+/// The characters loaded with an embedded font: the ones needed and the printable
+/// ASCII ones (so typing plain text does not load it again). A subset loaded again
+/// for new characters leaves the earlier one unused; saving leaves it out.
+fn with_ascii(needed: &std::collections::BTreeSet<char>) -> impl Iterator<Item = char> + '_ {
+    (' '..='~').chain(needed.iter().copied())
 }
 
 /// What paragraph grouping needs to know about a line of text.
@@ -132,27 +174,93 @@ pub(crate) struct LineInfo {
     pub upright: bool,
 }
 
+/// Groups pieces of text into lines and the lines into paragraphs (see
+/// `group_runs` and `group_lines`). Returns object indices, each paragraph in
+/// reading order (lines top to bottom, a line's pieces left to right); every piece
+/// is in one paragraph.
+pub(crate) fn group_paragraphs(pieces: &[LineInfo]) -> Vec<Vec<usize>> {
+    let runs = group_runs(pieces);
+    let lines: Vec<LineInfo> = runs
+        .iter()
+        .enumerate()
+        .map(|(r, run)| {
+            // The line's font: the one most of its width is in (a bold word does not
+            // make it a different line).
+            let mut widths: Vec<(&str, f32)> = Vec::new();
+            for &p in run {
+                let w = pieces[p].right - pieces[p].left;
+                match widths.iter_mut().find(|(f, _)| *f == pieces[p].font) {
+                    Some((_, total)) => *total += w,
+                    None => widths.push((&pieces[p].font, w)),
+                }
+            }
+            let font = widths.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map_or("", |(f, _)| f).to_string();
+            LineInfo {
+                index: r,
+                left: run.iter().map(|&p| pieces[p].left).fold(f32::MAX, f32::min),
+                right: run.iter().map(|&p| pieces[p].right).fold(f32::MIN, f32::max),
+                baseline: pieces[run[0]].baseline,
+                size: run.iter().map(|&p| pieces[p].size).fold(0.0, f32::max),
+                font,
+                upright: run.iter().all(|&p| pieces[p].upright),
+            }
+        })
+        .collect();
+    group_lines(&lines)
+        .into_iter()
+        .map(|g| g.into_iter().flat_map(|r| runs[r].iter().map(|&p| pieces[p].index)).collect())
+        .collect()
+}
+
+/// Pieces on the same baseline close to each other (closer than most column gaps)
+/// as lines: positions in `pieces`, each line left to right.
+fn group_runs(pieces: &[LineInfo]) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..pieces.len()).collect();
+    order.sort_by(|&a, &b| pieces[b].baseline.total_cmp(&pieces[a].baseline));
+    // Rows: pieces on one baseline.
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    for p in order {
+        let piece = &pieces[p];
+        match rows.last_mut() {
+            Some(row)
+                if piece.upright
+                    && pieces[row[0]].upright
+                    && (pieces[row[0]].baseline - piece.baseline).abs() < 0.3 * pieces[row[0]].size.max(piece.size) =>
+            {
+                row.push(p)
+            }
+            _ => rows.push(vec![p]),
+        }
+    }
+    let mut runs = Vec::new();
+    for mut row in rows {
+        row.sort_by(|&a, &b| pieces[a].left.total_cmp(&pieces[b].left));
+        let mut run: Vec<usize> = Vec::new();
+        let mut right = f32::MIN;
+        for p in row {
+            let size = pieces[p].size.max(run.last().map_or(0.0, |&q| pieces[q].size));
+            if !run.is_empty() && pieces[p].left - right > 0.8 * size {
+                runs.push(std::mem::take(&mut run));
+                right = f32::MIN;
+            }
+            right = right.max(pieces[p].right);
+            run.push(p);
+        }
+        runs.push(run);
+    }
+    runs
+}
+
 /// Groups lines into paragraphs: lines in the same font and size, starting at the
-/// same left edge (the first one may be indented), evenly spaced up to double spacing.
-/// Text that shares its baseline with other text (a line in several pieces) stays
-/// on its own. Returns object indices, top to bottom; every line is in one group.
-pub(crate) fn group_paragraphs(lines: &[LineInfo]) -> Vec<Vec<usize>> {
-    // Other text on the same baseline next to it (a column further on does not count).
-    let alone = |l: &LineInfo| {
-        l.upright
-            && !lines.iter().any(|o| {
-                o.index != l.index
-                    && (o.baseline - l.baseline).abs() < 0.3 * l.size.max(o.size)
-                    && o.left < l.right + 0.8 * l.size
-                    && o.right > l.left - 0.8 * l.size
-            })
-    };
+/// same left edge (the first one may be indented), evenly spaced up to double
+/// spacing. Returns the lines' `index`es, top to bottom; every line is in one group.
+fn group_lines(lines: &[LineInfo]) -> Vec<Vec<usize>> {
     let mut order: Vec<&LineInfo> = lines.iter().collect();
     order.sort_by(|a, b| b.baseline.total_cmp(&a.baseline).then(a.left.total_cmp(&b.left)));
     // Each group: its lines (top to bottom) and whether it can take more.
     let mut groups: Vec<(Vec<&LineInfo>, bool)> = Vec::new();
     for line in order {
-        let joinable = alone(line);
+        let joinable = line.upright;
         let fits = |g: &Vec<&LineInfo>| {
             let last = g[g.len() - 1];
             let gap = last.baseline - line.baseline;
@@ -311,40 +419,117 @@ impl Doc {
         }
     }
 
+    /// A font loaded into the document for writing `text`: face `index` of `data`
+    /// (known as `key`) cut down to the characters needed (see `with_ascii`). None
+    /// if it lacks some of the characters or may not be embedded.
+    fn edit_font(&self, key: &str, data: &[u8], index: u32, text: &str) -> Option<FPDF_FONT> {
+        use std::collections::BTreeSet;
+        const FPDF_FONT_TRUETYPE: c_int = 2;
+        let needed: BTreeSet<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+        if let Some((font, has)) = self.edit_fonts.borrow().get(key)
+            && needed.is_subset(has)
+        {
+            return Some(*font);
+        }
+        if super::super::subset::covered(data, index, needed.iter().copied()).len() < needed.len() {
+            return None;
+        }
+        let mut chars: BTreeSet<char> =
+            self.edit_fonts.borrow().get(key).map(|(_, has)| has.clone()).unwrap_or_default();
+        chars.extend(super::super::subset::covered(data, index, with_ascii(&needed)));
+        let bytes = super::super::subset::subset(data, index, &chars).ok()?;
+        let font =
+            unsafe { self.lib.FPDFText_LoadFont(self.handle, bytes.as_ptr(), bytes.len() as _, FPDF_FONT_TRUETYPE, 1) };
+        if font.is_null() {
+            return None;
+        }
+        if let Some((old, _)) = self.edit_fonts.borrow_mut().insert(key.to_string(), (font, chars)) {
+            unsafe { self.lib.FPDFFont_Close(old) };
+        }
+        Some(font)
+    }
+
+    /// The fonts to try, in order, when the text's own font cannot write `text`: for
+    /// a standard-looking font and text the standard fonts can write, the standard
+    /// font (nothing to embed); the installed font of the same family; the standard
+    /// font; Noto Sans (included with magic-pdf).
+    fn fallback_fonts(&self, own: FPDF_FONT, text: &str) -> Vec<FPDF_FONT> {
+        let lib = self.lib;
+        let name = unsafe { font_name(lib, own) };
+        let (_, _, bold, italic) = unsafe { traits(lib, own) };
+        let win_ansi = text.chars().all(|c| c.is_whitespace() || in_win_ansi(c));
+        let standard = || {
+            win_ansi
+                .then(|| unsafe { lib.FPDFText_LoadStandardFont(self.handle, standard_font_for(lib, own)) })
+                .filter(|f| !f.is_null())
+        };
+        let installed = || {
+            let found = super::super::system_fonts::find(&name, bold, italic)?;
+            let key = format!("{}#{}", found.path.display(), found.index);
+            if let Some((font, has)) = self.edit_fonts.borrow().get(&key)
+                && text.chars().filter(|c| !c.is_whitespace()).all(|c| has.contains(&c))
+            {
+                return Some(*font);
+            }
+            let data = std::fs::read(&found.path).ok()?;
+            self.edit_font(&key, &data, found.index, text)
+        };
+        let noto = || {
+            let data = match (bold, italic) {
+                (false, false) => crate::fonts::REGULAR,
+                (true, false) => crate::fonts::BOLD,
+                (false, true) => crate::fonts::ITALIC,
+                (true, true) => crate::fonts::BOLD_ITALIC,
+            };
+            self.edit_font(&format!("noto-{bold}-{italic}"), data, 0, text)
+        };
+        let standard_like = !super::super::system_fonts::standard_alternatives(&name).is_empty();
+        let mut fonts = Vec::new();
+        if standard_like {
+            fonts.extend(standard());
+        }
+        fonts.extend(installed());
+        if !standard_like {
+            fonts.extend(standard());
+        }
+        fonts.extend(noto());
+        fonts
+    }
+
     /// Applies `change` to page `index` without writing the page's content (see the
-    /// module documentation). Uses the closest standard font where the text's own
-    /// font cannot write the new text.
+    /// module documentation). Where the text's own font cannot write the new text,
+    /// uses another (see `fallback_fonts`).
     pub fn change_text(&self, index: usize, change: &TextChange) -> Result<TextChanged, String> {
         let cannot = || t("some of these characters cannot be written in this text's font").to_string();
         let before = self.page(index).ok_or(t("page not found"))?.objects_bounds(&change.objects)?;
-        let first = self.page(index).ok_or(t("page not found"))?.apply_change(change, false);
-        match first {
-            Ok(Applied::Done(after)) => Ok(TextChanged { before, after }),
-            Ok(Applied::NeedsStandardFont) => {
-                self.discard_page(index);
-                let writable =
-                    change.text.as_deref().unwrap_or("").chars().all(|c| c.is_whitespace() || in_win_ansi(c));
-                if !writable {
-                    return Err(cannot());
-                }
-                let page = self.page(index).ok_or(t("page not found"))?;
-                match page.apply_change(change, true) {
-                    Ok(Applied::Done(after)) => Ok(TextChanged { before, after }),
-                    Ok(Applied::NeedsStandardFont) => {
-                        self.discard_page(index);
-                        Err(cannot())
-                    }
-                    Err(e) => {
-                        self.discard_page(index);
-                        Err(e)
+        let own = {
+            let page = self.page(index).ok_or(t("page not found"))?;
+            let first = page.text_object(*change.objects.first().ok_or(t("the text was not found on the page"))?)?;
+            unsafe { self.lib.FPDFTextObj_GetFont(first) }
+        };
+        let mut choices = vec![FontChoice::Own];
+        let mut fallbacks_added = false;
+        let mut i = 0;
+        while i < choices.len() {
+            let page = self.page(index).ok_or(t("page not found"))?;
+            match page.apply_change(change, choices[i]) {
+                Ok(Applied::Done(after)) => return Ok(TextChanged { before, after }),
+                Ok(Applied::NeedsOtherFont) => {
+                    self.discard_page(index);
+                    if !fallbacks_added {
+                        fallbacks_added = true;
+                        let text = change.text.as_deref().unwrap_or("");
+                        choices.extend(self.fallback_fonts(own, text).into_iter().map(FontChoice::Other));
                     }
                 }
+                Err(e) => {
+                    self.discard_page(index);
+                    return Err(e);
+                }
             }
-            Err(e) => {
-                self.discard_page(index);
-                Err(e)
-            }
+            i += 1;
         }
+        Err(cannot())
     }
 
     /// Replaces `find` with `replace` in every text object of the document and writes
@@ -354,21 +539,42 @@ impl Doc {
     pub fn replace_text(&self, find: &str, replace: &str, match_case: bool) -> Result<(usize, usize), String> {
         let (mut replaced, mut failed) = (0, 0);
         for index in 0..self.page_count() {
-            let Some(objects) = self.page(index).map(|p| p.text_objects().0) else { continue };
-            // Last first: a text replaced by nothing is removed, which moves the
-            // objects after it down by one.
-            for obj in objects.into_iter().rev() {
-                let (text, n) = replace_all(&obj.text, find, replace, match_case);
+            let Some((objects, paragraphs)) = self.page(index).map(|p| p.text_objects()) else { continue };
+            let lines: Vec<Vec<TextObject>> = paragraphs
+                .iter()
+                .flat_map(|para| {
+                    let members: Vec<TextObject> =
+                        para.iter().filter_map(|i| objects.iter().find(|o| o.index == *i).cloned()).collect();
+                    TextObject::lines(&members).into_iter().map(|l| l.to_vec()).collect::<Vec<_>>()
+                })
+                .collect();
+            // Objects removed so far on this page (indices as read): a changed line
+            // keeps its first piece, so the objects after a removed one move down.
+            let mut removed: Vec<usize> = Vec::new();
+            for line in lines {
+                let old = TextObject::line_text(&line);
+                let (text, n) = replace_all(&old, find, replace, match_case);
                 if n == 0 {
                     continue;
                 }
-                let change = TextChange { objects: vec![obj.index], text: Some(text), ..Default::default() };
+                if text == old {
+                    replaced += n;
+                    continue;
+                }
+                let now = |i: usize| i - removed.iter().filter(|&&r| r < i).count();
+                let change = TextChange {
+                    objects: line.iter().map(|o| now(o.index)).collect(),
+                    text: Some(text.clone()),
+                    ..Default::default()
+                };
                 match self.change_text(index, &change) {
                     Ok(_) => {
                         // Written right away: a failed change later on this page drops
                         // the page's unwritten changes.
                         self.page(index).ok_or(t("page not found"))?.generate()?;
                         replaced += n;
+                        let gone = if text.trim().is_empty() { 0 } else { 1 };
+                        removed.extend(line[gone..].iter().map(|o| o.index));
                     }
                     Err(_) => failed += n,
                 }
@@ -394,26 +600,21 @@ impl<'d> Page<'d> {
                 {
                     continue;
                 }
-                let text = text_of(lib, obj, tp.handle);
-                if text.trim().is_empty() {
+                let Some(o) = describe(lib, obj, tp.handle, i as usize) else { continue };
+                if o.text.trim().is_empty() {
                     continue;
                 }
-                let Some(rect) = bounds(lib, obj) else { continue };
                 let m = matrix(lib, obj);
-                let scale = (m.c * m.c + m.d * m.d).sqrt();
-                let size = font_size(lib, obj) * if scale > 0.0 { scale } else { 1.0 };
-                let (mut cr, mut cg, mut cb, mut ca) = (0, 0, 0, 255);
-                lib.FPDFPageObj_GetFillColor(obj, &mut cr, &mut cg, &mut cb, &mut ca);
                 lines.push(LineInfo {
-                    index: i as usize,
-                    left: rect.left,
-                    right: rect.right,
-                    baseline: m.f,
-                    size,
+                    index: o.index,
+                    left: o.rect.left,
+                    right: o.rect.right,
+                    baseline: o.baseline,
+                    size: o.size,
                     font: font_name(lib, lib.FPDFTextObj_GetFont(obj)),
                     upright: m.a > 0.0 && m.d > 0.0 && m.b.abs() < 1e-3 * m.a && m.c.abs() < 1e-3 * m.d,
                 });
-                out.push(TextObject { index: i as usize, text, rect, size, color: [cr as u8, cg as u8, cb as u8] });
+                out.push(o);
             }
         }
         (out, group_paragraphs(&lines))
@@ -489,7 +690,7 @@ impl<'d> Page<'d> {
         }
     }
 
-    fn apply_change(&self, change: &TextChange, standard: bool) -> Result<Applied, String> {
+    fn apply_change(&self, change: &TextChange, choice: FontChoice) -> Result<Applied, String> {
         let lib = self.lib();
         let objs = change.objects.iter().map(|&i| self.text_object(i)).collect::<Result<Vec<_>, _>>()?;
         let Some(&first) = objs.first() else { return Err(t("the text was not found on the page").into()) };
@@ -501,14 +702,25 @@ impl<'d> Page<'d> {
         let mut current = objs.clone();
         if let Some(text) = &change.text {
             let tp = self.text_page().ok_or(t("could not render the page"))?;
-            let old: Vec<String> = objs.iter().map(|&o| unsafe { text_of(lib, o, tp.handle) }).collect();
+            let infos: Vec<TextObject> = objs
+                .iter()
+                .enumerate()
+                .map(|(i, &o)| unsafe { describe(lib, o, tp.handle, i) })
+                .collect::<Option<_>>()
+                .ok_or(t("the text was not found on the page"))?;
             drop(tp);
-            let font = unsafe {
-                let own = lib.FPDFTextObj_GetFont(first);
-                if standard { lib.FPDFText_LoadStandardFont(self.doc.handle, standard_font_for(lib, own)) } else { own }
+            // The lines as stored: their pieces (left to right) and their text.
+            let line_infos = TextObject::lines(&infos);
+            let pieces: Vec<Vec<FPDF_PAGEOBJECT>> =
+                line_infos.iter().map(|l| l.iter().map(|o| objs[o.index]).collect()).collect();
+            let old: Vec<String> = line_infos.iter().map(|l| TextObject::line_text(l)).collect();
+            let carriers: Vec<FPDF_PAGEOBJECT> = pieces.iter().map(|p| p[0]).collect();
+            let (font, own_font) = match choice {
+                FontChoice::Own => (unsafe { lib.FPDFTextObj_GetFont(first) }, true),
+                FontChoice::Other(f) => (f, false),
             };
             if font.is_null() {
-                return Ok(Applied::NeedsStandardFont);
+                return Ok(Applied::NeedsOtherFont);
             }
             let scale_x = (m0.a * m0.a + m0.b * m0.b).sqrt().max(1e-6);
             let measure = |s: &str| -> f32 {
@@ -526,43 +738,52 @@ impl<'d> Page<'d> {
                     w
                 }
             };
-            let width = (objs.len() > 1).then(|| {
-                objs.iter().filter_map(|&o| unsafe { bounds(lib, o) }).map(|b| b.right - b.left).fold(0.0, f32::max)
-                    / scale_x
+            let width = (line_infos.len() > 1).then(|| {
+                line_infos.iter().map(|l| l[l.len() - 1].rect.right - l[0].rect.left).fold(0.0, f32::max) / scale_x
                     * 1.02
             });
             let lines = layout_lines(&old, text, width, &measure);
-            let matrices: Vec<FS_MATRIX> = objs.iter().map(|&o| unsafe { matrix(lib, o) }).collect();
-            let spacing = if objs.len() > 1 {
-                (matrices[0].f - matrices[matrices.len() - 1].f) / (objs.len() - 1) as f32
-            } else {
-                1.2 * raw_size * scale_y
-            };
+            let n = carriers.len();
+            let matrices: Vec<FS_MATRIX> = carriers.iter().map(|&o| unsafe { matrix(lib, o) }).collect();
+            let spacing =
+                if n > 1 { (matrices[0].f - matrices[n - 1].f) / (n - 1) as f32 } else { 1.2 * raw_size * scale_y };
             let mut placed: Vec<(FPDF_PAGEOBJECT, &str)> = Vec::new();
             let mut remove: Vec<FPDF_PAGEOBJECT> = Vec::new();
+            let mut kept: Vec<FPDF_PAGEOBJECT> = Vec::new();
             let mut after = first;
             for (i, line) in lines.iter().enumerate() {
-                let own = objs.get(i).copied();
+                let own = pieces.get(i);
+                // A line that stays as it was keeps its pieces (and their fonts).
+                if let Some(p) = own
+                    && old[i] == *line
+                {
+                    kept.extend(p);
+                    after = p[p.len() - 1];
+                    continue;
+                }
                 if line.is_empty() {
-                    remove.extend(own);
+                    remove.extend(own.into_iter().flatten());
                     continue;
                 }
                 let obj = match own {
-                    Some(o) if !standard => o,
+                    Some(p) if own_font => {
+                        remove.extend(&p[1..]);
+                        p[0]
+                    }
                     _ => {
-                        let like = objs[i.min(objs.len() - 1)];
-                        let mut m = matrices[i.min(objs.len() - 1)];
-                        if i >= objs.len() {
-                            m.f -= spacing * (i + 1 - objs.len()) as f32;
+                        let like = carriers[i.min(n - 1)];
+                        let mut m = matrices[i.min(n - 1)];
+                        if i >= n {
+                            m.f -= spacing * (i + 1 - n) as f32;
                         }
                         let new = unsafe { self.new_text_object(font, raw_size, like, &m) };
                         if new.is_null() {
-                            return Ok(Applied::NeedsStandardFont);
+                            return Ok(Applied::NeedsOtherFont);
                         }
                         let at = match own {
-                            Some(o) => {
-                                remove.push(o);
-                                self.index_of(o)
+                            Some(p) => {
+                                remove.extend(p);
+                                self.index_of(p[0])
                             }
                             None => self.index_of(after).map(|i| i + 1),
                         };
@@ -574,19 +795,17 @@ impl<'d> Page<'d> {
                 placed.push((obj, line));
                 after = obj;
             }
-            remove.extend(objs.iter().skip(lines.len()).copied());
+            remove.extend(pieces.iter().skip(lines.len()).flatten());
             for &o in &remove {
                 self.remove(o);
             }
-            if !standard {
-                // The font shows the new text only if reading it back gives it.
-                let tp = self.text_page().ok_or(t("could not render the page"))?;
-                let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-                if placed.iter().any(|(o, line)| squash(&unsafe { text_of(lib, *o, tp.handle) }) != squash(line)) {
-                    return Ok(Applied::NeedsStandardFont);
-                }
+            // The font shows the new text only if reading it back gives it.
+            let tp = self.text_page().ok_or(t("could not render the page"))?;
+            let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            if placed.iter().any(|(o, line)| squash(&unsafe { text_of(lib, *o, tp.handle) }) != squash(line)) {
+                return Ok(Applied::NeedsOtherFont);
             }
-            current = placed.into_iter().map(|(o, _)| o).collect();
+            current = kept.into_iter().chain(placed.into_iter().map(|(o, _)| o)).collect();
         }
         if change.delete {
             for &o in &current {
@@ -695,12 +914,25 @@ mod tests {
     }
 
     #[test]
-    fn a_line_in_pieces_is_not_grouped() {
-        let mut lines = vec![line(0, 72.0, 720.0, 10.0), line(1, 72.0, 708.0, 10.0), line(2, 72.0, 696.0, 10.0)];
-        lines[1].right = 120.0;
-        lines.push(LineInfo { index: 3, left: 125.0, right: 200.0, ..line(3, 0.0, 708.0, 10.0) });
-        let groups = group_paragraphs(&lines);
-        assert!(groups.contains(&vec![1]) && groups.contains(&vec![3]), "{groups:?}");
+    fn pieces_of_a_line_join_and_columns_stay_apart() {
+        let piece = |index: usize, left: f32, right: f32, baseline: f32| LineInfo {
+            index,
+            left,
+            right,
+            baseline,
+            size: 10.0,
+            font: "Helvetica".into(),
+            upright: true,
+        };
+        let lines = vec![
+            piece(0, 72.0, 100.0, 720.0),
+            piece(1, 103.0, 140.0, 720.0), // a space after the first piece
+            piece(2, 140.0, 160.0, 720.2), // touching, a slightly different baseline
+            piece(3, 320.0, 400.0, 720.0), // the next column
+            piece(4, 72.0, 150.0, 708.0),
+            piece(5, 320.0, 400.0, 708.0),
+        ];
+        assert_eq!(group_paragraphs(&lines), vec![vec![0, 1, 2, 4], vec![3, 5]]);
     }
 
     fn chars(s: &str) -> f32 {

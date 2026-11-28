@@ -16,6 +16,8 @@ pub mod rich;
 pub mod shapes;
 pub mod sign;
 pub mod signatures;
+mod subset;
+mod system_fonts;
 pub mod textbox;
 pub mod trust;
 mod worker;
@@ -2372,6 +2374,18 @@ mod tests {
         assert_eq!(text_objects(&engine, 1), objects);
     }
 
+    /// Waits up to a minute for the next page change: for operations over the whole
+    /// document, which slow test machines take longer than the usual wait for.
+    fn pages_changed_slow(engine: &Engine) {
+        loop {
+            match engine.rx.recv_timeout(Duration::from_secs(60)).expect("engine response") {
+                Response::PagesChanged { .. } => return,
+                Response::Error { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    }
+
     #[test]
     fn find_and_replace_changes_every_page_and_is_undoable() {
         let (_serial, engine) = start();
@@ -2380,7 +2394,7 @@ mod tests {
             doc: 1,
             op: PageOp::ReplaceText { find: "lazy dog".into(), replace: "sleepy cat".into(), match_case: true },
         });
-        let _ = pages_changed(&engine);
+        pages_changed_slow(&engine);
         let (replaced, failed) = recv_until(&engine, |r| match r {
             Response::Replaced { replaced, failed, .. } => Some((replaced, failed)),
             _ => None,
@@ -2419,6 +2433,135 @@ mod tests {
             assert!(t.ends_with(&format!("line {}, .", k + 1)), "line {} reads {t:?}", k + 1);
         }
         assert_eq!(texts.iter().filter(|t| t.starts_with("The quick")).count(), 32);
+    }
+
+    fn pieces() -> PathBuf {
+        fixtures().join("pieces.pdf")
+    }
+
+    /// The pieces fixture's paragraph: its objects in reading order, and its lines'
+    /// text.
+    fn pieces_paragraph(engine: &Engine, doc: DocId) -> (Vec<TextObject>, Vec<String>) {
+        let (objects, paragraphs) = text_objects_and_paragraphs(engine, doc, 0);
+        let para = paragraphs.iter().max_by_key(|p| p.len()).unwrap();
+        let members: Vec<TextObject> =
+            para.iter().map(|i| objects.iter().find(|o| o.index == *i).unwrap().clone()).collect();
+        let lines = TextObject::lines(&members).into_iter().map(TextObject::line_text).collect();
+        (members, lines)
+    }
+
+    #[test]
+    fn text_in_pieces_reads_as_lines_of_one_paragraph() {
+        let (_serial, engine) = start();
+        open(&engine, 1, pieces());
+        let (objects, paragraphs) = text_objects_and_paragraphs(&engine, 1, 0);
+        let (members, lines) = pieces_paragraph(&engine, 1);
+        assert_eq!(
+            lines,
+            ["The quick brown fox jumps over", "the lazy dog and keeps running", "until the end."],
+            "{members:?}"
+        );
+        assert_eq!(members.len(), 6 + 7 + 3, "one object per word, \"running\" in two");
+        let column: Vec<String> = paragraphs
+            .iter()
+            .filter(|p| p.len() == 2)
+            .flatten()
+            .map(|i| objects.iter().find(|o| o.index == *i).unwrap().text.clone())
+            .collect();
+        assert_eq!(column, ["Column two", "stays apart"], "{paragraphs:?}");
+    }
+
+    #[test]
+    fn replace_finds_words_across_pieces() {
+        let (_serial, engine) = start();
+        open(&engine, 1, pieces());
+        engine.send(Request::EditPages {
+            doc: 1,
+            op: PageOp::ReplaceText { find: "keeps running".into(), replace: "stops walking".into(), match_case: true },
+        });
+        let _ = pages_changed(&engine);
+        let r = recv_until(&engine, |r| match r {
+            Response::Replaced { replaced, failed, .. } => Some((replaced, failed)),
+            _ => None,
+        });
+        assert_eq!(r, (1, 0));
+        let (members, lines) = pieces_paragraph(&engine, 1);
+        assert_eq!(lines[1], "the lazy dog and stops walking");
+        assert_eq!(lines[0], "The quick brown fox jumps over");
+        assert!(members.iter().any(|o| o.text.trim() == "brown"), "the other lines keep their pieces (the bold word)");
+    }
+
+    #[test]
+    fn editing_one_line_of_pieces_keeps_the_others() {
+        let (_serial, engine) = start();
+        open(&engine, 1, pieces());
+        let (members, lines) = pieces_paragraph(&engine, 1);
+        let text = format!("{} {} until the very end.", lines[0], lines[1]);
+        let change =
+            TextChange { objects: members.iter().map(|o| o.index).collect(), text: Some(text), ..Default::default() };
+        edit_and_wait(&engine, 1, change);
+        let (after, lines_after) = pieces_paragraph(&engine, 1);
+        assert_eq!(lines_after[..2], lines[..2]);
+        assert_eq!(lines_after[2], "until the very end.");
+        assert_eq!(after.len(), 6 + 7 + 1, "only the changed line became one object");
+        // Undo brings the pieces back.
+        engine.send(Request::Undo { doc: 1 });
+        let _ = pages_changed(&engine);
+        assert_eq!(pieces_paragraph(&engine, 1).0.len(), 16);
+    }
+
+    #[test]
+    fn characters_the_pdf_font_lacks_come_from_an_embedded_subset() {
+        let (_serial, engine) = start();
+        open(&engine, 1, sample());
+        let heading = text_objects(&engine, 1).into_iter().find(|o| o.text == "Page 1").unwrap();
+        // Helvetica as the sample uses it (and the standard fonts) cannot write these.
+        let text = "Zażółć gęślą jaźń, Ωμέγα, Привет";
+        edit_and_wait(&engine, 1, edit(heading.index, text));
+        assert!(text_objects(&engine, 1).iter().any(|o| o.text == text));
+        let path = std::env::temp_dir().join(format!("magic-pdf-subset-{}.pdf", std::process::id()));
+        engine.send(Request::Save { doc: 1, path: path.clone() });
+        recv_until(&engine, |r| matches!(r, Response::Saved { .. }).then_some(()));
+        // Compared with the file saved before the change, by the same means.
+        engine.send(Request::Undo { doc: 1 });
+        let _ = pages_changed(&engine);
+        let before = save_bytes(&engine, 1, "before-subset").len() as i64;
+        let grown = std::fs::metadata(&path).unwrap().len() as i64 - before;
+        eprintln!("GROWN {grown}");
+        assert!(grown < 80_000, "the font is embedded as a subset: {grown} bytes more");
+        open(&engine, 2, path.clone());
+        assert!(text_objects(&engine, 2).iter().any(|o| o.text == text), "saved and read back");
+        std::fs::remove_file(path).ok();
+    }
+
+    fn save_bytes(engine: &Engine, doc: DocId, name: &str) -> Vec<u8> {
+        let path = std::env::temp_dir().join(format!("magic-pdf-{name}-{}.pdf", std::process::id()));
+        engine.send(Request::Save { doc, path: path.clone() });
+        recv_until(engine, |r| matches!(r, Response::Saved { .. }).then_some(()));
+        let data = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).ok();
+        data
+    }
+
+    #[test]
+    fn fonts_loaded_for_a_cancelled_preview_are_not_saved() {
+        let (_serial, engine) = start();
+        open(&engine, 1, sample());
+        let heading = text_objects(&engine, 1).into_iter().find(|o| o.text == "Page 1").unwrap();
+        let rect = PdfBox { left: 300.0, bottom: 300.0, right: 400.0, top: 400.0 };
+        engine.send(Request::AddAnnot { doc: 1, page: 0, annot: square(rect, [0, 0, 255]) });
+        let _ = annots(&engine, 1);
+        let plain = save_bytes(&engine, 1, "no-preview");
+        let change = edit(heading.index, "Zażółć");
+        engine.send(Request::PreviewText { doc: 1, page: 0, change, width_px: 800, rotation: Rotation::R0 });
+        let preview = recv_until(&engine, |r| match r {
+            Response::TextPreview { preview, .. } => Some(preview),
+            _ => None,
+        });
+        assert!(preview.is_ok());
+        let after = save_bytes(&engine, 1, "previewed");
+        let fonts = |d: &[u8]| d.windows(9).filter(|w| w == b"FontFile2").count();
+        assert_eq!(fonts(&after), fonts(&plain), "no font from the preview");
     }
 
     fn object_text(engine: &Engine, doc: DocId) -> String {

@@ -37,9 +37,12 @@ Built with Rust, [egui](https://github.com/emilk/egui) and Google's
   nudge with arrow keys; undo/redo, Save / Save As (deleted annotations are removed from the file)
 
 - Editing existing text: click a line or paragraph, change it and see the result live in
-  the PDF's own font (a matching standard font where that font lacks the characters);
+  the PDF's own font; where that font lacks characters, the installed font of the same
+  family (e.g. Arial), else a standard font or Noto Sans, embedded with only the characters
+  used;
   paragraphs re-wrap to their width, unchanged lines keep their breaks; drag text to move
-  it, change its size and colour, or delete it; undoable
+  it, change its size and colour, or delete it; undoable. Lines the PDF stores in pieces (a word
+  per piece, as many programs write them) are edited as whole lines; unchanged lines keep their pieces
 - Find and replace (Ctrl+H) across all pages
 
 - Form filling: text fields, checkboxes, radio buttons, combo and list boxes

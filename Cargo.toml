@@ -1,6 +1,6 @@
 [package]
 name = "magic-pdf"
-version = "0.16.2"
+version = "0.17.0"
 edition = "2024"
 description = "Lightweight cross-platform PDF viewer with horizontal page layout"
 license = "AGPL-3.0-or-later"
@@ -32,6 +32,10 @@ lopdf = { version = "0.47.0", default-features = false }
 similar = { version = "3.2.1", default-features = false }
 sys-locale = "0.3.2"
 roxmltree = "0.21.2"
+# Editing text: finding installed fonts, and reading fonts to embed only the
+# characters used. The versions eframe already uses, so nothing new is built.
+fontique = "0.11.1"
+ttf-parser = "0.25.1"
 
 [build-dependencies]
 # Embeds the icon into Windows builds; unused elsewhere.

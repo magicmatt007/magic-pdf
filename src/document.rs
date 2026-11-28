@@ -245,9 +245,11 @@ pub struct TextEditing {
 }
 
 impl TextEditing {
-    pub fn new(page: usize, objects: &[&crate::engine::TextObject]) -> TextEditing {
-        let first = objects[0];
-        let text = objects.iter().map(|o| o.text.trim()).collect::<Vec<_>>().join(" ");
+    /// Editing `objects` (a paragraph or line, in reading order) on `page`.
+    pub fn new(page: usize, objects: &[crate::engine::TextObject]) -> TextEditing {
+        use crate::engine::TextObject;
+        let first = &objects[0];
+        let text = TextObject::lines(objects).into_iter().map(TextObject::line_text).collect::<Vec<_>>().join(" ");
         let rect = objects.iter().skip(1).fold(first.rect, |r, o| PdfBox {
             left: r.left.min(o.rect.left),
             bottom: r.bottom.min(o.rect.bottom),
@@ -1043,11 +1045,12 @@ mod tests {
             rect: PdfBox { left: 10.0, bottom: 10.0, right: 40.0, top: 20.0 },
             size: 10.0,
             color: [0, 0, 0],
+            baseline: 12.0,
         };
-        tab.text_editing = Some(TextEditing::new(0, &[&obj]));
+        tab.text_editing = Some(TextEditing::new(0, std::slice::from_ref(&obj)));
         assert!(!tab.commit_text_edit(), "nothing changed: nothing to keep");
         assert!(tab.outbox.is_empty() && tab.text_editing.is_none());
-        let mut e = TextEditing::new(0, &[&obj]);
+        let mut e = TextEditing::new(0, std::slice::from_ref(&obj));
         e.text = "New".into();
         tab.text_editing = Some(e);
         assert!(tab.commit_text_edit());

@@ -83,6 +83,9 @@ struct OpenDoc {
     signatures: Vec<SignatureInfo>,
     /// What the last find and replace did: (replaced, failed).
     last_replace: (usize, usize),
+    /// Text was edited or previewed: fonts loaded for it that ended up unused are
+    /// left out when saving.
+    text_edited: bool,
 }
 
 impl OpenDoc {
@@ -97,7 +100,15 @@ impl OpenDoc {
         // Text still being typed into a form field is committed only when the field
         // loses focus; without this it would be missing from the file.
         self.doc.kill_form_focus();
-        let bytes = self.export_pdfium(lib)?;
+        let mut bytes = self.export_pdfium(lib)?;
+        // Fonts loaded for text previews that were not kept. A signed file keeps its
+        // bytes (an unused font in the appended part is harmless).
+        if self.text_edited && !self.signed() {
+            match super::lopdf_ops::prune(&bytes) {
+                Ok(pruned) => bytes = pruned,
+                Err(e) => log::warn!("unused objects not removed: {e}"),
+            }
+        }
         // Replies as other applications read them. lopdf cannot rewrite encrypted
         // files; those keep magic-pdf's replies only.
         Ok(super::lopdf_ops::write_standard_replies(&bytes, self.signed()).unwrap_or_else(|e| {
@@ -688,6 +699,7 @@ impl Worker {
                         form_dirty: false,
                         signatures: info.signatures.clone(),
                         last_replace: (0, 0),
+                        text_edited: false,
                     },
                 );
                 self.send(Response::Opened { doc: id, info });
@@ -731,7 +743,9 @@ impl Worker {
 
     /// Renders how a text change would look and drops the change again.
     fn preview_text(&mut self, doc: DocId, page: usize, change: TextChange, width_px: u32, rotation: Rotation) {
-        let Some(od) = self.docs.get(&doc) else { return };
+        let Some(od) = self.docs.get_mut(&doc) else { return };
+        od.text_edited = true;
+        let od = &*od;
         od.doc.kill_form_focus();
         let result = (|| {
             let changed = od.doc.change_text(page, &change)?;
@@ -1389,6 +1403,9 @@ const MAX_EXPORT_SIDE: f32 = 14000.0;
 /// Applies a page operation; bookmarks are rewritten in the saved bytes (PDFium
 /// cannot write them) and the document reopened from those.
 fn apply_op(lib: Lib, od: &mut OpenDoc, op: &PageOp) -> Result<usize, String> {
+    if matches!(op, PageOp::EditText { .. } | PageOp::ReplaceText { .. }) {
+        od.text_edited = true;
+    }
     match op {
         PageOp::SetProperties { properties } => {
             od.doc.kill_form_focus();

@@ -401,7 +401,7 @@ fn edit_text_input(ui: &Ui, tab: &mut DocTab, response: &egui::Response, view: R
         if let Some(obj) = objects.get(nth) {
             let members = paragraph_of(tab, 0, obj.index);
             DEBUG_EDIT.call_once(|| {
-                let mut e = TextEditing::new(0, &members.iter().collect::<Vec<_>>());
+                let mut e = TextEditing::new(0, &members);
                 if !typed.is_empty() {
                     e.text = typed;
                 }
@@ -480,7 +480,7 @@ fn edit_text_input(ui: &Ui, tab: &mut DocTab, response: &egui::Response, view: R
         if let Some(obj) = hit {
             let members = paragraph_of(tab, page, obj.index);
             ui.ctx().set_cursor_icon(CursorIcon::Text);
-            let start = || TextEditing::new(page, &members.iter().collect::<Vec<_>>());
+            let start = || TextEditing::new(page, &members);
             for m in &members {
                 tab.text_outlines.push((page, m.rect, m.index == obj.index));
             }
