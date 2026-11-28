@@ -355,7 +355,9 @@ impl Doc {
         let (mut replaced, mut failed) = (0, 0);
         for index in 0..self.page_count() {
             let Some(objects) = self.page(index).map(|p| p.text_objects().0) else { continue };
-            for obj in objects {
+            // Last first: a text replaced by nothing is removed, which moves the
+            // objects after it down by one.
+            for obj in objects.into_iter().rev() {
                 let (text, n) = replace_all(&obj.text, find, replace, match_case);
                 if n == 0 {
                     continue;

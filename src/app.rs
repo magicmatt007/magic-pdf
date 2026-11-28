@@ -514,7 +514,9 @@ impl App {
     fn check_for_updates(&mut self, manual: bool) {
         self.settings.last_update_check = crate::settings::now();
         self.settings.save();
-        if manual {
+        // A download in progress or ready to install stays as it is.
+        let busy = matches!(self.update, UpdateUi::Downloading(_) | UpdateUi::Ready(..));
+        if manual && !busy {
             self.update = UpdateUi::Checking;
         }
         let tx = self.update_events.0.clone();
@@ -527,7 +529,9 @@ impl App {
 
     fn update_ui(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.update_events.1.try_recv() {
+            let busy = matches!(self.update, UpdateUi::Downloading(_) | UpdateUi::Ready(..));
             match ev {
+                UpdateEvent::Checked { .. } if busy => {}
                 UpdateEvent::Checked { result, manual } => match result {
                     Ok(Some(r)) if manual || self.settings.skipped_version.as_deref() != Some(r.version()) => {
                         self.update = UpdateUi::Available(r);
@@ -841,7 +845,7 @@ impl App {
     /// engine, so a request sent next (save, print) includes it. True if text was pending.
     fn commit_edits(&mut self, doc: DocId) -> bool {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == doc) else { return false };
-        let pending = tab.commit_annot_edit();
+        let pending = tab.commit_annot_edit() | tab.commit_text_edit();
         let queued: Vec<Request> = std::mem::take(&mut tab.outbox);
         for req in queued {
             self.send(req);
@@ -1840,6 +1844,9 @@ impl App {
     }
 
     fn replace_ui(&mut self, ctx: &egui::Context) {
+        if self.tabs.is_empty() {
+            self.replace_dialog = None;
+        }
         let Some((find, replace, match_case)) = &mut self.replace_dialog else { return };
         let mut open = true;
         let mut go = false;
