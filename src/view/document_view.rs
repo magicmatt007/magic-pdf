@@ -247,7 +247,11 @@ pub fn show(ui: &mut Ui, tab: &mut DocTab, mut cx: ViewContext<'_>) {
     update_current_page(tab, view);
 
     paint_pages(ui, tab, view, &mut cx);
-    paint_text_editing(ui, tab, view);
+    if cx.tool == Tool::EditText {
+        paint_text_editing(ui, tab, view);
+    } else {
+        tab.text_outlines.clear();
+    }
     if tab.mode == LayoutMode::Grid
         && let Some(rect) = tab.grid_focus.and_then(|p| tab.layout.page_rect(p))
     {
@@ -495,13 +499,8 @@ fn edit_text_input(ui: &Ui, tab: &mut DocTab, response: &egui::Response, view: R
         let change = crate::engine::TextChange { objects: e.objects, delete: true, ..Default::default() };
         tab.outbox
             .push(Request::EditPages { doc: tab.id, op: crate::engine::PageOp::EditText { page: e.page, change } });
-    } else if commit && let Some(e) = tab.text_editing.take() {
-        let change = e.change();
-        let emptied = change.text.as_ref().is_some_and(|t| t.trim().is_empty());
-        if !change.is_empty() && !emptied {
-            tab.outbox
-                .push(Request::EditPages { doc: tab.id, op: crate::engine::PageOp::EditText { page: e.page, change } });
-        }
+    } else if commit {
+        tab.commit_text_edit();
     } else if cancel {
         tab.text_editing = None;
     }

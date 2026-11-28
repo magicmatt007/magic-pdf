@@ -2403,6 +2403,24 @@ mod tests {
         assert_eq!(r, (0, 0));
     }
 
+    #[test]
+    fn replacing_whole_texts_with_nothing_keeps_the_rest_in_place() {
+        let (_serial, engine) = start();
+        open(&engine, 1, sample());
+        // "Page 1" (the heading) disappears; the lines after it also contain "page 1".
+        engine.send(Request::EditPages {
+            doc: 1,
+            op: PageOp::ReplaceText { find: "page 1".into(), replace: String::new(), match_case: false },
+        });
+        let _ = pages_changed(&engine);
+        let texts: Vec<String> = text_objects(&engine, 1).into_iter().map(|o| o.text.trim().to_string()).collect();
+        assert!(!texts.iter().any(|t| t.to_lowercase().contains("page 1")), "{texts:?}");
+        for (k, t) in texts.iter().filter(|t| t.starts_with("The quick")).enumerate() {
+            assert!(t.ends_with(&format!("line {}, .", k + 1)), "line {} reads {t:?}", k + 1);
+        }
+        assert_eq!(texts.iter().filter(|t| t.starts_with("The quick")).count(), 32);
+    }
+
     fn object_text(engine: &Engine, doc: DocId) -> String {
         text_objects(engine, doc).into_iter().map(|o| o.text).collect::<Vec<_>>().join(" ")
     }

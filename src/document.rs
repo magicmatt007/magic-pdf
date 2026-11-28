@@ -537,6 +537,20 @@ impl DocTab {
     /// Sends the comment or text box text still being typed (it is otherwise sent when
     /// the field loses focus). Called before saving, printing and closing so the typing
     /// is not missing. Returns true if there was something to send.
+    /// Keeps the text change open in the edit-text panel (as Enter does); true if
+    /// there was one.
+    pub fn commit_text_edit(&mut self) -> bool {
+        let Some(e) = self.text_editing.take() else { return false };
+        let change = e.change();
+        let emptied = change.text.as_ref().is_some_and(|t| t.trim().is_empty());
+        if change.is_empty() || emptied {
+            return false;
+        }
+        let op = crate::engine::PageOp::EditText { page: e.page, change };
+        self.outbox.push(Request::EditPages { doc: self.id, op });
+        true
+    }
+
     pub fn commit_annot_edit(&mut self) -> bool {
         let id = self.id;
         let exists = self.selected_annot.as_ref().is_some_and(|s| self.annot(s.page, s.index).is_some());
@@ -1018,6 +1032,30 @@ mod tests {
         assert!(f.matches(&bare));
         f.with_comment = false;
         assert!(f.matches(&text_box));
+    }
+
+    #[test]
+    fn an_open_text_edit_is_kept_by_saving_and_dropped_when_unchanged() {
+        let mut tab = DocTab::new(1, PathBuf::from("t.pdf"), LayoutMode::SinglePage, None);
+        let obj = crate::engine::TextObject {
+            index: 4,
+            text: "Old".into(),
+            rect: PdfBox { left: 10.0, bottom: 10.0, right: 40.0, top: 20.0 },
+            size: 10.0,
+            color: [0, 0, 0],
+        };
+        tab.text_editing = Some(TextEditing::new(0, &[&obj]));
+        assert!(!tab.commit_text_edit(), "nothing changed: nothing to keep");
+        assert!(tab.outbox.is_empty() && tab.text_editing.is_none());
+        let mut e = TextEditing::new(0, &[&obj]);
+        e.text = "New".into();
+        tab.text_editing = Some(e);
+        assert!(tab.commit_text_edit());
+        assert!(matches!(
+            &tab.outbox[..],
+            [Request::EditPages { op: crate::engine::PageOp::EditText { change, .. }, .. }]
+                if change.objects == [4] && change.text.as_deref() == Some("New")
+        ));
     }
 
     #[test]
