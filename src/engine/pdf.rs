@@ -3,6 +3,7 @@
 
 use crate::i18n::{t, tf};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::os::raw::{c_int, c_ulong};
 use std::ptr;
@@ -201,6 +202,31 @@ pub fn pdf_date_now() -> String {
 }
 
 /// A PDF date in the time's own zone (`Z` for UTC).
+/// A PDF date ("D:20261102100000+01'00'") as text that sorts in time order (UTC);
+/// dates that cannot be read sort first.
+pub(crate) fn pdf_date_key(date: &str) -> String {
+    let digits: String = date.trim_start_matches("D:").chars().take_while(|c| c.is_ascii_digit()).collect();
+    let field = |from: usize, len: usize, default: u32| {
+        digits.get(from..from + len).and_then(|s| s.parse().ok()).unwrap_or(default)
+    };
+    let local = chrono::NaiveDate::from_ymd_opt(field(0, 4, 0) as i32, field(4, 2, 1), field(6, 2, 1))
+        .and_then(|d| d.and_hms_opt(field(8, 2, 0), field(10, 2, 0), field(12, 2, 0)));
+    let Some(local) = local.filter(|_| digits.len() >= 4) else { return String::new() };
+    // The zone after the digits: Z, +HH'mm' or -HH'mm'.
+    let rest = &date.trim_start_matches("D:")[digits.len()..];
+    let zone: String = rest.chars().skip(1).filter(|c| c.is_ascii_digit()).collect();
+    let offset = zone.get(0..2).and_then(|h| h.parse::<i64>().ok()).unwrap_or(0) * 60
+        + zone.get(2..4).and_then(|m| m.parse::<i64>().ok()).unwrap_or(0);
+    let offset = if rest.starts_with('-') {
+        -offset
+    } else if rest.starts_with('+') {
+        offset
+    } else {
+        0
+    };
+    (local - chrono::Duration::minutes(offset)).format("%Y%m%d%H%M%S").to_string()
+}
+
 fn pdf_date(time: chrono::DateTime<chrono::FixedOffset>) -> String {
     let offset = time.offset().local_minus_utc();
     let stamp = time.format("%Y%m%d%H%M%S");
@@ -1805,6 +1831,9 @@ impl<'d> Page<'d> {
     pub fn annots(&self, skip: impl Fn(usize) -> bool) -> Vec<AnnotInfo> {
         let lib = self.lib();
         let mut out = Vec::new();
+        // Review states written by other applications: (annotation they belong to,
+        // date, state). Acrobat writes them as hidden annotations.
+        let mut states: Vec<(usize, String, String)> = Vec::new();
         for index in 0..self.annot_count() {
             if skip(index) {
                 continue;
@@ -1816,6 +1845,11 @@ impl<'d> Page<'d> {
             }
             let flags = unsafe { lib.FPDFAnnot_GetFlags(a.handle) };
             if flags & FPDF_ANNOT_FLAG_HIDDEN != 0 {
+                if let Some(parent) = self.reply_parent(&a)
+                    && let Some(state) = self.review_state(&a)
+                {
+                    states.push((parent, self.annot_string(&a, "M"), state));
+                }
                 continue;
             }
             let kind = match subtype {
@@ -1914,11 +1948,12 @@ impl<'d> Page<'d> {
             }
             i
         };
+        let roots: Vec<usize> = (0..out.len()).map(root).collect();
         let threads: Vec<(usize, usize)> = out
             .iter()
             .enumerate()
             .filter(|(_, a)| a.in_reply_to.is_some())
-            .map(|(i, _)| (i, root(i)))
+            .map(|(i, _)| (i, roots[i]))
             .filter(|&(i, r)| i != r)
             .collect();
         for (child, parent) in threads {
@@ -1927,18 +1962,42 @@ impl<'d> Page<'d> {
             if !self.annot_string(&a, super::lopdf_ops::REPLY_COPY_KEY).is_empty() {
                 continue;
             }
-            let state = self.annot_string(&a, "State");
             let c = out[child].clone();
-            let p = &mut out[parent];
-            if !state.is_empty() && self.annot_string(&a, "StateModel") != "Marked" {
-                if p.status.is_empty() || p.status == "None" {
-                    p.status = state;
-                }
-            } else {
-                p.other_replies.push(Reply { author: c.author, date: c.modified, text: c.contents });
+            match self.review_state(&a) {
+                Some(state) => states.push((c.in_reply_to.unwrap_or(c.index), c.modified, state)),
+                None => out[parent].other_replies.push(Reply { author: c.author, date: c.modified, text: c.contents }),
+            }
+        }
+        // The most recent state counts (each change of state is a new annotation);
+        // magic-pdf's own status, if set, comes first.
+        let mut latest: HashMap<usize, (String, String)> = HashMap::new();
+        for (target, date, state) in states {
+            let Some(at) = out.iter().position(|p| p.index == target) else { continue };
+            let key = pdf_date_key(&date);
+            if latest.get(&roots[at]).is_none_or(|(k, _)| key >= *k) {
+                latest.insert(roots[at], (key, state));
+            }
+        }
+        for (at, (_, state)) in latest {
+            // A status set in magic-pdf, also "none", replaces theirs.
+            if !self.annot(out[at].index).is_some_and(|a| self.has_key(&a, STATUS_KEY)) {
+                out[at].status = state;
             }
         }
         out
+    }
+
+    /// The review state an annotation sets for the one it replies to ("Accepted",
+    /// "Rejected", …), if it is a state annotation of the review model ("Marked" is a
+    /// checkmark, not a status). magic-pdf's own copies of its status do not count.
+    fn review_state(&self, a: &Annot) -> Option<String> {
+        let state = self.annot_string(a, "State");
+        let own = !self.annot_string(a, super::lopdf_ops::REPLY_COPY_KEY).is_empty();
+        (!state.is_empty() && !own && self.annot_string(a, "StateModel") != "Marked").then_some(state)
+    }
+
+    fn has_key(&self, a: &Annot, key: &str) -> bool {
+        self.lib().is_true(unsafe { self.lib().FPDFAnnot_HasKey(a.handle, key) })
     }
 
     fn annot_string(&self, a: &Annot, key: &str) -> String {
@@ -2030,7 +2089,13 @@ impl<'d> Page<'d> {
     /// Everything needed to recreate an annotation elsewhere (copy and paste).
     pub fn annot_clip(&self, index: usize) -> Result<NewAnnot, String> {
         let lib = self.lib();
-        let info = self.annots(|i| i != index).into_iter().next().ok_or(t("this annotation cannot be copied"))?;
+        // All annotations are read: replies and review states of other applications
+        // are annotations of their own, joined to this one's thread there.
+        let info = self
+            .annots(|_| false)
+            .into_iter()
+            .find(|a| a.index == index)
+            .ok_or(t("this annotation cannot be copied"))?;
         let a = self.annot(index).ok_or(t("annotation not found"))?;
         if matches!(info.kind, AnnotKind::Other | AnnotKind::Line) {
             return Err(tf("{kind} annotations cannot be copied", &[("kind", &info.kind.label())]));
@@ -2043,7 +2108,10 @@ impl<'d> Page<'d> {
         n.author = info.author.clone();
         n.vertices = info.vertices.clone();
         n.status = info.status.clone();
-        n.replies = serde_json::from_str(&self.annot_string(&a, REPLIES_KEY)).unwrap_or_default();
+        // Replies other applications wrote stay behind with the original: the copy
+        // keeps them as its own, in the order they are shown.
+        n.replies = info.other_replies.clone();
+        n.replies.extend(serde_json::from_str::<Vec<Reply>>(&self.annot_string(&a, REPLIES_KEY)).unwrap_or_default());
         let measure = self.annot_string(&a, MEASURE_KEY);
         n.measure = (!measure.is_empty()).then_some(measure);
         if let Some(rich) = info.rich {
@@ -2320,7 +2388,12 @@ impl<'d> Page<'d> {
                 lib.FPDFAnnot_SetStringValue_str(a.handle, REPLIES_KEY, &json);
             }
             if let Some(status) = &change.status {
-                undo.status = Some(string(STATUS_KEY));
+                // Undo brings back the status shown, also one another application set.
+                undo.status = Some(if self.has_key(&a, STATUS_KEY) {
+                    string(STATUS_KEY)
+                } else {
+                    self.annots(|_| false).into_iter().find(|i| i.index == index).map(|i| i.status).unwrap_or_default()
+                });
                 lib.FPDFAnnot_SetStringValue_str(a.handle, STATUS_KEY, status);
             }
             if let Some(text) = change.contents.as_ref().filter(|_| !is_box) {
@@ -2930,6 +3003,18 @@ mod font_tests {
 
 #[cfg(test)]
 mod date_tests {
+    #[test]
+    fn pdf_dates_sort_in_time_order() {
+        let key = super::pdf_date_key;
+        assert!(key("D:20261102100000Z") > key("D:20261101100000Z"));
+        // 10:00 in Zurich is before 10:00 UTC.
+        assert!(key("D:20261102100000+01'00'") < key("D:20261102100000Z"));
+        assert_eq!(key("D:20261102100000+01'00'"), key("D:20261102090000Z"));
+        assert_eq!(key("D:20261102053000-03'30'"), key("D:20261102090000"));
+        assert_eq!(key("D:2026"), key("D:20260101000000Z"));
+        assert!(key("") < key("D:19990101"));
+    }
+
     #[test]
     fn pdf_dates_carry_their_zone() {
         let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();

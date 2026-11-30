@@ -419,6 +419,13 @@ fn standard_replies(doc: &mut Document) {
             Object::Array(a) => (None, a.clone()),
             _ => continue,
         };
+        // Annotations other applications set a review state for.
+        let reviewed: std::collections::HashSet<ObjectId> = refs
+            .iter()
+            .filter_map(|r| doc.get_dictionary(r.as_reference().ok()?).ok())
+            .filter(|d| !d.has(REPLY_COPY_KEY.as_bytes()) && d.has(b"State"))
+            .filter_map(|d| d.get(b"IRT").and_then(Object::as_reference).ok())
+            .collect();
         let mut keep = Vec::new();
         let mut parents = Vec::new();
         for r in refs {
@@ -441,17 +448,23 @@ fn standard_replies(doc: &mut Document) {
                 .ok()
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default();
-            let status = dict
-                .get(STATUS_KEY.as_bytes())
-                .and_then(lopdf::decode_text_string)
-                .ok()
-                .filter(|s| super::commands::STATUSES[1..].contains(&s.as_str()));
+            let status = dict.get(STATUS_KEY.as_bytes()).and_then(lopdf::decode_text_string).ok().and_then(|s| {
+                match s.as_str() {
+                    s if super::commands::STATUSES[1..].contains(&s) => Some(s.to_string()),
+                    // Cleared: written only to replace another application's state.
+                    "" | "None" if reviewed.contains(&id) => Some("None".to_string()),
+                    _ => None,
+                }
+            });
+            // The state counts from when the annotation was last changed (other
+            // applications show the most recent state).
+            let date = dict.get(b"M").ok().cloned();
             if !replies.is_empty() || status.is_some() {
-                parents.push((id, dict.get(b"Rect").ok().cloned(), replies, status));
+                parents.push((id, dict.get(b"Rect").ok().cloned(), replies, status, date));
             }
             keep.push(r);
         }
-        for (parent, rect, replies, status) in parents {
+        for (parent, rect, replies, status, date) in parents {
             // The review status as other applications store it: a hidden state
             // annotation in reply to the annotation (state model "Review").
             if let Some(state) = status {
@@ -468,6 +481,9 @@ fn standard_replies(doc: &mut Document) {
                 d.set("StateModel", text_string("Review"));
                 d.set("State", text_string(&state));
                 d.set("Contents", text_string(&state));
+                if let Some(date) = &date {
+                    d.set("M", date.clone());
+                }
                 d.set("NM", text_string(&format!("magic-pdf-state-{}-{}", parent.0, parent.1)));
                 d.set(REPLY_COPY_KEY, text_string("1"));
                 keep.push(Object::Reference(doc.add_object(d)));
