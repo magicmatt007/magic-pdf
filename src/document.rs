@@ -336,6 +336,9 @@ pub struct DocTab {
     /// Scroll request in screen points, applied by the view.
     pub pending_scroll: Vec2,
     pub single_page_scroll_acc: f32,
+    /// The last scrolling came from a mouse wheel (whole steps), not from a trackpad
+    /// (pixels or fractions of a step).
+    pub wheel_steps: bool,
     /// View rectangle from the last frame.
     pub view_rect: Rect,
 
@@ -439,6 +442,7 @@ impl DocTab {
             pending_reveal: None,
             pending_scroll: Vec2::ZERO,
             single_page_scroll_acc: 0.0,
+            wheel_steps: true,
             view_rect: Rect::NOTHING,
             search: SearchState::default(),
             texts: HashMap::new(),

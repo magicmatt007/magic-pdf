@@ -701,6 +701,12 @@ fn word_at(tab: &DocTab, page: usize, p: Pos2) -> Option<PdfBox> {
     text.chars[a..=b].iter().filter_map(|c| c.rect).reduce(PdfBox::union)
 }
 
+/// Whether a scroll event comes from a mouse wheel (whole lines or pages), not from
+/// a trackpad.
+fn wheel_in_steps(unit: egui::MouseWheelUnit, delta: Vec2) -> bool {
+    !matches!(unit, egui::MouseWheelUnit::Point) && delta.x == 0.0 && delta.y.fract() == 0.0
+}
+
 fn handle_input(ui: &Ui, tab: &mut DocTab, response: &egui::Response, view: Rect, cx: &mut ViewContext<'_>) {
     let (scroll, zoom_delta, shift, pointer) =
         ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.shift, i.pointer.hover_pos()));
@@ -722,11 +728,21 @@ fn handle_input(ui: &Ui, tab: &mut DocTab, response: &egui::Response, view: Rect
         tab.relayout(view.size());
     }
 
-    // Wheel scrolling.
+    // Wheel scrolling. A mouse wheel scrolls in whole steps; a trackpad in points
+    // (Wayland, macOS, Windows) or fractions of a step (X11).
+    if let Some(steps) = ui.input(|i| {
+        i.raw.events.iter().rev().find_map(|e| match e {
+            egui::Event::MouseWheel { unit, delta, .. } => Some(wheel_in_steps(*unit, *delta)),
+            _ => None,
+        })
+    }) {
+        tab.wheel_steps = steps;
+    }
     let mut delta = Vec2::ZERO;
     if hovered && scroll != Vec2::ZERO {
         delta = scroll;
-        if tab.mode.is_horizontal() {
+        // A trackpad scrolls in the direction the fingers move.
+        if tab.mode.is_horizontal() && tab.wheel_steps {
             if shift {
                 // Shift+wheel scrolls vertically in horizontal mode (egui turned it into x).
                 delta = vec2(0.0, scroll.x + scroll.y);
@@ -2485,6 +2501,16 @@ pub fn focus_annot(tab: &mut DocTab, page: usize, index: usize, edit: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wheels_scroll_in_steps_and_trackpads_do_not() {
+        use eframe::egui::{MouseWheelUnit, vec2};
+        assert!(super::wheel_in_steps(MouseWheelUnit::Line, vec2(0.0, -1.0)));
+        assert!(super::wheel_in_steps(MouseWheelUnit::Page, vec2(0.0, 2.0)));
+        assert!(!super::wheel_in_steps(MouseWheelUnit::Point, vec2(0.0, -14.0)), "Wayland trackpad");
+        assert!(!super::wheel_in_steps(MouseWheelUnit::Line, vec2(0.0, -0.35)), "X11 trackpad");
+        assert!(!super::wheel_in_steps(MouseWheelUnit::Line, vec2(0.2, -1.0)), "a sideways swipe");
+    }
+
     use super::*;
     use crate::engine::{DocInfo, PageGeom, PageText, Rotation, TextChar};
     use std::path::PathBuf;
@@ -2987,6 +3013,43 @@ mod tests {
         let (cx, cy) = ((rect.left + rect.right) / 2.0, (rect.bottom + rect.top) / 2.0);
         assert!((cx - 300.0).abs() < 4.0 && (cy - 400.0).abs() < 4.0, "dropped under the mouse: {rect:?}");
         assert!(sent_rect(&tab).is_none(), "not also moved on its own page");
+    }
+
+    #[test]
+    fn a_trackpad_scrolls_up_and_down_in_the_horizontal_layout() {
+        let scrolled = |unit: egui::MouseWheelUnit, delta: Vec2| {
+            let ctx = egui::Context::default();
+            let mut tab = DocTab::new(1, PathBuf::from("t.pdf"), LayoutMode::Horizontal, None);
+            tab.state = LoadState::Ready(DocInfo { page_sizes: vec![(595.0, 842.0); 3], ..Default::default() });
+            for p in 0..3 {
+                tab.geoms.insert(p, PageGeom { size: (595.0, 842.0), origin: (0.0, 0.0), rotation: Rotation::R0 });
+            }
+            // Taller than the view: there is room to scroll down.
+            tab.viewport.fit = FitMode::None;
+            tab.viewport.zoom = 1.5;
+            let mut cache = TextureCache::new(usize::MAX);
+            for _ in 0..3 {
+                frame_with(&ctx, &mut tab, &mut cache, Vec::new(), Tool::Hand);
+            }
+            let before = tab.viewport.offset;
+            let wheel = egui::Event::MouseWheel {
+                unit,
+                delta,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let at = tab.view_rect.center();
+            frame_with(&ctx, &mut tab, &mut cache, vec![egui::Event::PointerMoved(at), wheel], Tool::Hand);
+            for _ in 0..30 {
+                frame_with(&ctx, &mut tab, &mut cache, vec![egui::Event::PointerMoved(at)], Tool::Hand);
+            }
+            tab.viewport.offset - before
+        };
+        let trackpad = scrolled(egui::MouseWheelUnit::Point, vec2(0.0, -120.0));
+        assert!(trackpad.y > 10.0 && trackpad.x.abs() < 0.01, "down, not sideways: {trackpad:?}");
+        let wheel = scrolled(egui::MouseWheelUnit::Line, vec2(0.0, -1.0));
+        assert!(wheel.x > 10.0 && wheel.y.abs() < 0.01, "a mouse wheel moves along the row: {wheel:?}");
     }
 
     #[test]
