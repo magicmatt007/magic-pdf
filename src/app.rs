@@ -2297,13 +2297,23 @@ impl App {
             }
             egui::Panel::bottom("status").show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.weak(status);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match notice {
-                        Some(n) => {
-                            ui.strong(n);
-                        }
-                        None => {
-                            ui.weak(tab.path.display().to_string());
+                    // The page information first; the notice or the file's path gets
+                    // the rest of the row (a long path loses its start, never the
+                    // name).
+                    ui.add(egui::Label::new(egui::RichText::new(status).weak()).truncate());
+                    let room = (ui.available_width() - 24.0).max(0.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.set_max_width(room);
+                        match notice {
+                            Some(n) => {
+                                ui.add(egui::Label::new(egui::RichText::new(n).strong()).truncate());
+                            }
+                            None => {
+                                let full = tab.path.display().to_string();
+                                let shown = fit_path(ui, &tab.path, room);
+                                ui.add(egui::Label::new(egui::RichText::new(shown).weak()).truncate())
+                                    .on_hover_text(full);
+                            }
                         }
                     });
                 });
@@ -4550,6 +4560,27 @@ fn short_title(title: &str) -> String {
 }
 
 /// The last two folders of a path, e.g. `…\datasheets\out` (whole if short).
+/// `path` shortened from the start to fit `width` points: "…\\Review\\file.pdf".
+fn fit_path(ui: &Ui, path: &Path, width: f32) -> String {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let measure =
+        |s: &str| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), egui::Color32::WHITE)).size().x;
+    let full = path.display().to_string();
+    if measure(&full) <= width {
+        return full;
+    }
+    let sep = std::path::MAIN_SEPARATOR;
+    let parts: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    for start in 1..parts.len() {
+        let rest = parts[start..].join(&sep.to_string());
+        let shown = format!("…{sep}{rest}");
+        if measure(&shown) <= width {
+            return shown;
+        }
+    }
+    parts.last().cloned().unwrap_or(full)
+}
+
 fn short_folder(dir: &Path) -> String {
     let parts: Vec<_> = dir.components().collect();
     if parts.len() <= 3 {

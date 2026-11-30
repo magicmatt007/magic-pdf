@@ -247,6 +247,7 @@ pub fn show(ui: &mut Ui, tab: &mut DocTab, mut cx: ViewContext<'_>) {
     update_current_page(tab, view);
 
     paint_pages(ui, tab, view, &mut cx);
+    scroll_bars(ui, tab, view);
     if cx.tool == Tool::EditText {
         paint_text_editing(ui, tab, view);
     } else {
@@ -503,6 +504,58 @@ fn edit_text_input(ui: &Ui, tab: &mut DocTab, response: &egui::Response, view: R
         tab.commit_text_edit();
     } else if cancel {
         tab.text_editing = None;
+    }
+}
+
+/// Scroll bars along the right and bottom edges of the view, where the document is
+/// larger than the view: drag the bar, or click beside it to move a screen.
+fn scroll_bars(ui: &Ui, tab: &mut DocTab, view: Rect) {
+    const THICK: f32 = 10.0;
+    let content = tab.layout.size * tab.viewport.zoom;
+    let shown = [content.x > view.width() + 0.5, content.y > view.height() + 0.5];
+    for axis in 0..2 {
+        if !shown[axis] {
+            continue;
+        }
+        // The other bar leaves the corner free.
+        let corner = if shown[1 - axis] { THICK } else { 0.0 };
+        let track = if axis == 1 {
+            Rect::from_min_max(pos2(view.right() - THICK, view.top()), pos2(view.right(), view.bottom() - corner))
+        } else {
+            Rect::from_min_max(pos2(view.left(), view.bottom() - THICK), pos2(view.right() - corner, view.bottom()))
+        };
+        let (len, visible) = if axis == 1 { (track.height(), view.height()) } else { (track.width(), view.width()) };
+        let total = content[axis];
+        let thumb_len = (len * visible / total).clamp(24.0_f32.min(len), len);
+        let travel = (len - thumb_len).max(1.0);
+        let max_offset = (total - visible).max(1.0);
+        let pos = (tab.viewport.offset[axis] * tab.viewport.zoom / max_offset).clamp(0.0, 1.0) * travel;
+        let thumb = if axis == 1 {
+            Rect::from_min_size(pos2(track.left(), track.top() + pos), vec2(THICK, thumb_len))
+        } else {
+            Rect::from_min_size(pos2(track.left() + pos, track.top()), vec2(thumb_len, THICK))
+        };
+        let id = egui::Id::unique(("scroll_bar", tab.id, axis));
+        let resp = ui.interact(track, id, egui::Sense::click_and_drag());
+        if resp.dragged() {
+            let delta = resp.drag_delta()[axis];
+            tab.viewport.offset[axis] += delta / travel * max_offset / tab.viewport.zoom;
+        } else if resp.clicked()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            // A screen towards the click.
+            let before = p[axis] < thumb.min[axis];
+            let step = visible * 0.9 / tab.viewport.zoom;
+            tab.viewport.offset[axis] += if before { -step } else { step };
+        }
+        let visuals = ui.visuals();
+        let active = resp.hovered() || resp.dragged();
+        let color = visuals.text_color().gamma_multiply(if active { 0.6 } else { 0.35 });
+        let painter = ui.painter_at(view);
+        if active {
+            painter.rect_filled(track, CornerRadius::same(5), visuals.extreme_bg_color.gamma_multiply(0.6));
+        }
+        painter.rect_filled(thumb.shrink(2.0), CornerRadius::same(4), color);
     }
 }
 
