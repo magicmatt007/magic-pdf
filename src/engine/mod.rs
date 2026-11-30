@@ -3324,4 +3324,117 @@ mod tests {
         assert_eq!(pages_changed(&engine).0.properties.title, "Invoice");
         std::fs::remove_dir_all(dir).ok();
     }
+
+    #[test]
+    fn moving_an_annotation_keeps_the_replies_of_other_applications() {
+        let (_serial, engine) = start();
+        let scan = |engine: &Engine, doc: DocId| {
+            engine.send(Request::ScanAnnots { doc });
+            annots(engine, doc)
+        };
+        let dir = std::env::temp_dir().join(format!("magic-pdf-move-thread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("thread.pdf");
+        std::fs::write(&src, reply_thread_pdf()).unwrap();
+        open(&engine, 1, src);
+        let sq = scan(&engine, 1).into_iter().find(|a| a.kind == AnnotKind::Square).unwrap();
+        assert_eq!(sq.other_replies.len(), 2);
+        let target = PdfBox { left: 100.0, bottom: 100.0, right: 200.0, top: 200.0 };
+        engine.send(Request::MoveAnnotToPage { doc: 1, page: 0, index: sq.index, to_page: 0, rect: target });
+        let moved = scan(&engine, 1).into_iter().find(|a| a.kind == AnnotKind::Square).unwrap();
+        let texts =
+            |a: &AnnotInfo| a.other_replies.iter().chain(&a.replies).map(|r| r.text.clone()).collect::<Vec<_>>();
+        assert_eq!(texts(&moved), ["Done", "Thanks"], "the thread moves along");
+        let out = dir.join("moved.pdf");
+        engine.send(Request::Save { doc: 1, path: out.clone() });
+        recv_until(&engine, |r| matches!(r, Response::Saved { .. }).then_some(()));
+        open(&engine, 2, out);
+        let saved = scan(&engine, 2).into_iter().find(|a| a.kind == AnnotKind::Square).unwrap();
+        assert_eq!(texts(&saved), ["Done", "Thanks"], "and is still there after saving");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn the_latest_review_state_of_another_application_counts() {
+        use lopdf::{Document, Object, dictionary};
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.new_object_id();
+        let rect = || vec![300.into(), 300.into(), 400.into(), 400.into()];
+        let square = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Square", "Rect" => rect(), "C" => vec![0.into(), 0.into(), 1.into()],
+            "P" => page_id,
+        });
+        // As Acrobat writes them: every change of state is a new (hidden) state
+        // annotation. The newer one is listed first here: its date decides.
+        let state = |doc: &mut Document, state: &str, date: &str| {
+            doc.add_object(dictionary! {
+                "Type" => "Annot", "Subtype" => "Text", "Rect" => rect(), "IRT" => square, "F" => 30,
+                "StateModel" => Object::string_literal("Review"), "State" => Object::string_literal(state),
+                "M" => Object::string_literal(date), "T" => Object::string_literal("Bob"), "P" => page_id,
+            })
+        };
+        let first = state(&mut doc, "Accepted", "D:20261101100000Z");
+        let second = state(&mut doc, "Rejected", "D:20261102100000Z");
+        doc.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page", "Parent" => pages_id, "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Annots" => vec![square.into(), second.into(), first.into()],
+            }),
+        );
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1 }),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog);
+        let path = std::env::temp_dir().join(format!("magic-pdf-states-{}.pdf", std::process::id()));
+        doc.save(&path).unwrap();
+
+        let (_serial, engine) = start();
+        open(&engine, 1, path.clone());
+        engine.send(Request::ScanAnnots { doc: 1 });
+        let sq = annots(&engine, 1).into_iter().find(|a| a.kind == AnnotKind::Square).unwrap();
+        assert_eq!(sq.status, "Rejected", "the most recent state");
+
+        // Cleared in magic-pdf: stays cleared, and undo brings the state back.
+        let set_status = |status: &str| {
+            engine.send(Request::UpdateAnnot {
+                doc: 1,
+                page: 0,
+                index: sq.index,
+                change: AnnotChange { status: Some(status.into()), ..Default::default() },
+            });
+            let list = annots(&engine, 1);
+            list.into_iter().find(|a| a.kind == AnnotKind::Square).unwrap().status
+        };
+        assert_eq!(set_status(""), "", "no status any more");
+        engine.send(Request::Undo { doc: 1 });
+        let list = annots(&engine, 1);
+        assert_eq!(list.into_iter().find(|a| a.kind == AnnotKind::Square).unwrap().status, "Rejected");
+        assert_eq!(set_status(""), "");
+
+        // Saved: cleared for other applications too (the most recent state is "None"),
+        // and still cleared when opened again.
+        let out = std::env::temp_dir().join(format!("magic-pdf-states-saved-{}.pdf", std::process::id()));
+        engine.send(Request::Save { doc: 1, path: out.clone() });
+        recv_until(&engine, |r| matches!(r, Response::Saved { .. }).then_some(()));
+        let saved = lopdf::Document::load(&out).unwrap();
+        let text = |d: &lopdf::Dictionary, k: &[u8]| d.get(k).and_then(lopdf::decode_text_string).unwrap_or_default();
+        let latest = saved
+            .objects
+            .values()
+            .filter_map(|o| o.as_dict().ok())
+            .filter(|d| d.has(b"IRT") && text(d, b"StateModel") == "Review")
+            .max_by_key(|d| super::pdf::pdf_date_key(&text(d, b"M")))
+            .map(|d| text(d, b"State"));
+        assert_eq!(latest.as_deref(), Some("None"));
+        open(&engine, 2, out.clone());
+        engine.send(Request::ScanAnnots { doc: 2 });
+        let sq = annots(&engine, 2).into_iter().find(|a| a.kind == AnnotKind::Square).unwrap();
+        assert!(sq.status.is_empty() || sq.status == "None", "{}", sq.status);
+        std::fs::remove_file(path).ok();
+        std::fs::remove_file(out).ok();
+    }
 }
