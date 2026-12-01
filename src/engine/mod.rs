@@ -168,7 +168,10 @@ mod tests {
         set_subpixel_text(Some(true));
         let (_, bgr) = render(&engine, 1, 0, Rotation::R0, 3);
         set_subpixel_text(None);
-        assert!(coloured(&rgb) > coloured(&grey) + 50, "colour smoothing at the edges of letters");
+        // macOS draws text with the system's own smoothing, which has no colour.
+        if cfg!(not(target_os = "macos")) {
+            assert!(coloured(&rgb) > coloured(&grey) + 50, "colour smoothing at the edges of letters");
+        }
         assert!(rgb.as_chunks::<4>().0.iter().all(|p| p[3] == 255), "opaque");
         // The other subpixel order: red and blue swapped.
         let swapped: Vec<u8> = rgb.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
