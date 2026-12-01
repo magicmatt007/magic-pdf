@@ -17,7 +17,8 @@ else
 fi
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 echo "Downloading $URL"
-curl -fL "$URL" -o "$TMP/pdfium.tgz"
+# Network hiccups on CI machines happen; try again before failing.
+curl -fL --retry 5 --retry-delay 5 --retry-all-errors "$URL" -o "$TMP/pdfium.tgz"
 tar -xzf "$TMP/pdfium.tgz" -C "$TMP"
 mkdir -p third_party/pdfium
 cp "$TMP/$LIB" third_party/pdfium/
