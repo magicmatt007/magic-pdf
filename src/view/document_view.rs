@@ -1537,7 +1537,11 @@ fn paint_pages(ui: &Ui, tab: &mut DocTab, view: Rect, cx: &mut ViewContext<'_>) 
                     tab.wanted.retain(|(k, _)| *k != key);
                     tab.wanted.push((key, distance * 0.5));
                 }
-                painter.image(tex.id(), screen, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+                // The crisp render is drawn at exactly its own pixel size: its height
+                // follows the page's proportions and can be a pixel off the rounded
+                // screen height, and stretching by that pixel blurs every line.
+                let at = if shown == key { pixel_rect(screen.min, tex.size(), ppp) } else { screen };
+                painter.image(tex.id(), at, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
             }
             None => {
                 // Nothing yet: ask for a fast low-resolution render first.
@@ -1556,6 +1560,12 @@ fn paint_pages(ui: &Ui, tab: &mut DocTab, view: Rect, cx: &mut ViewContext<'_>) 
     }
     paint_drag_target(&painter, tab, view);
     paint_draft(&painter, tab, view, cx);
+}
+
+/// Where a render of `size` pixels is drawn 1:1 with its top left corner at `min`
+/// (on a whole pixel).
+fn pixel_rect(min: Pos2, size: [usize; 2], ppp: f32) -> Rect {
+    Rect::from_min_size(min, vec2(size[0] as f32, size[1] as f32) / ppp)
 }
 
 /// Draws the visible tiles of `page` rendered `full_w` pixels wide, and asks for the
@@ -2501,6 +2511,17 @@ pub fn focus_annot(tab: &mut DocTab, page: usize, index: usize, edit: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn renders_are_drawn_at_their_own_pixel_size() {
+        use eframe::egui::{pos2, vec2};
+        // 125 % display scaling: a page 1000.4 px wide on screen is rendered 1000 px
+        // wide and 1415 px tall (A4), while its screen height rounds to 1416 px.
+        let ppp = 1.25;
+        let r = super::pixel_rect(pos2(80.0, 40.0), [1000, 1415], ppp);
+        assert_eq!(r.size() * ppp, vec2(1000.0, 1415.0), "not stretched to 1416");
+        assert_eq!(r.min, pos2(80.0, 40.0));
+    }
+
     #[test]
     fn wheels_scroll_in_steps_and_trackpads_do_not() {
         use eframe::egui::{MouseWheelUnit, vec2};
