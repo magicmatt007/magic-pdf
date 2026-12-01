@@ -29,7 +29,7 @@ use crossbeam_channel::{Receiver, Sender};
 
 pub use commands::*;
 pub use pages::{HeaderFooter, Margins, PageMapping, PageOp, Watermark, move_target};
-pub use pdf::{FIELD_TEXT, pdf_date_now};
+pub use pdf::{FIELD_TEXT, pdf_date_now, set_subpixel_text};
 pub use rich::{Align, CharStyle, RichText};
 pub use worker::write_atomically;
 
@@ -153,6 +153,28 @@ mod tests {
             Response::RenderFailed { key: k } if k == key => panic!("render failed"),
             _ => None,
         })
+    }
+
+    #[test]
+    fn text_can_be_colour_smoothed_for_the_screen() {
+        let (_serial, engine) = start();
+        open(&engine, 1, sample());
+        let coloured = |rgba: &[u8]| {
+            rgba.as_chunks::<4>().0.iter().filter(|p| p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]) > 30).count()
+        };
+        let (_, grey) = render(&engine, 1, 0, Rotation::R0, 1);
+        set_subpixel_text(Some(false));
+        let (_, rgb) = render(&engine, 1, 0, Rotation::R0, 2);
+        set_subpixel_text(Some(true));
+        let (_, bgr) = render(&engine, 1, 0, Rotation::R0, 3);
+        set_subpixel_text(None);
+        assert!(coloured(&rgb) > coloured(&grey) + 50, "colour smoothing at the edges of letters");
+        assert!(rgb.as_chunks::<4>().0.iter().all(|p| p[3] == 255), "opaque");
+        // The other subpixel order: red and blue swapped.
+        let swapped: Vec<u8> = rgb.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+        assert_eq!(bgr, swapped);
+        let (_, back) = render(&engine, 1, 0, Rotation::R0, 4);
+        assert_eq!(back, grey, "grey again when turned off");
     }
 
     fn annots(engine: &Engine, doc: DocId) -> Vec<AnnotInfo> {

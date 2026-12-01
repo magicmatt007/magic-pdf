@@ -79,6 +79,11 @@ pub static TEXTS: &[(&str, &str)] = &[
     ("Rotate counter-clockwise\tCtrl+Shift+R", "Gegen den Uhrzeigersinn drehen\tCtrl+Shift+R"),
     ("Sidebar\tF9", "Seitenleiste\tF9"),
     ("Night mode (invert pages)", "Nachtmodus (Seiten invertieren)"),
+    ("Colour-smoothed text (sharper on most monitors)", "Farbgeglätteter Text (schärfer auf den meisten Bildschirmen)"),
+    (
+        "Draws text on pages the way ClearType does. Turn it off if letters show coloured edges.",
+        "Zeichnet Text auf den Seiten wie ClearType. Ausschalten, wenn Buchstaben farbige Ränder zeigen.",
+    ),
     ("Dark interface", "Dunkle Oberfläche"),
     ("Help", "Hilfe"),
     ("Make magic-pdf the default PDF viewer…", "magic-pdf als Standard-PDF-Programm festlegen…"),

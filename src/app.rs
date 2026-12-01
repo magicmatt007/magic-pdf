@@ -308,6 +308,7 @@ impl App {
         ctx.set_theme(if settings.dark_ui { egui::Theme::Dark } else { egui::Theme::Light });
         let mut cache = TextureCache::new(TEXTURE_BUDGET);
         cache.invert = settings.night_mode;
+        crate::engine::set_subpixel_text(settings.subpixel_order());
         let app_icon = ctx.load_texture(
             "app-icon",
             egui::ColorImage::from_rgba_unmultiplied([64, 64], include_bytes!("../assets/icons/magic-pdf-64.rgba")),
@@ -3907,6 +3908,7 @@ impl App {
         let mut open = self.show_settings;
         let s = &mut self.settings;
         let (mut dark, mut night) = (s.dark_ui, s.night_mode);
+        let mut subpixel = s.subpixel_order().is_some();
         let mut changed = false;
         let mut check_now = false;
         egui::Window::new(t("Settings")).open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
@@ -3949,6 +3951,9 @@ impl App {
                 ui.vertical(|ui| {
                     ui.checkbox(&mut dark, t("Dark interface"));
                     ui.checkbox(&mut night, t("Night mode (invert pages)"));
+                    ui.checkbox(&mut subpixel, t("Colour-smoothed text (sharper on most monitors)")).on_hover_text(t(
+                        "Draws text on pages the way ClearType does. Turn it off if letters show coloured edges.",
+                    ));
                     changed |= ui.checkbox(&mut s.show_sidebar, kb(t("Show the sidebar (F9)"))).changed();
                 });
                 ui.end_row();
@@ -3999,6 +4004,17 @@ impl App {
         }
         if night != self.settings.night_mode {
             self.set_night_mode(night);
+        }
+        if subpixel != self.settings.subpixel_order().is_some() {
+            self.settings.subpixel_text = Some(subpixel);
+            crate::engine::set_subpixel_text(self.settings.subpixel_order());
+            // Everything is drawn again.
+            self.cache.clear();
+            for tab in &mut self.tabs {
+                tab.requested.clear();
+                tab.last_wanted.clear();
+            }
+            changed = true;
         }
         if changed {
             self.settings.save();

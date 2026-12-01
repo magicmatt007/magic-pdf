@@ -25,6 +25,24 @@ pub type Lib = &'static dyn PdfiumLibraryBindings;
 
 // Constants from the PDFium public headers (not re-exported by pdfium-render).
 const FPDF_ANNOT: c_int = 0x01;
+const FPDF_LCD_TEXT: c_int = 0x02;
+const FPDF_BITMAP_BGRX: c_int = 3;
+
+/// How text on pages is drawn on screen: 0 grey smoothing, 1 colour smoothing for
+/// screens with red-green-blue subpixels, 2 for blue-green-red ones.
+static SUBPIXEL_TEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets how text on pages is drawn on screen (see `SUBPIXEL_TEXT`): colour
+/// smoothing (ClearType style) for a screen whose subpixels are in red-green-blue
+/// order (`bgr` false) or the reverse, or None for grey smoothing.
+pub fn set_subpixel_text(order: Option<bool>) {
+    let v = match order {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    SUBPIXEL_TEXT.store(v, std::sync::atomic::Ordering::Relaxed);
+}
 const FPDF_REVERSE_BYTE_ORDER: c_int = 0x10;
 const FPDF_BITMAP_BGRA: c_int = 4;
 const FPDF_INCREMENTAL: FPDF_DWORD = 1;
@@ -881,14 +899,20 @@ impl<'d> Page<'d> {
         let (rx, ry, width, height) = region;
         let (fw, fh) = (full.0 as c_int, full.1 as c_int);
         let (ox, oy) = (-(rx as c_int), -(ry as c_int));
+        // Colour smoothing needs an opaque bitmap (pages are; printing never uses it).
+        let subpixel = if printing { 0 } else { SUBPIXEL_TEXT.load(std::sync::atomic::Ordering::Relaxed) };
+        let format = if subpixel != 0 { FPDF_BITMAP_BGRX } else { FPDF_BITMAP_BGRA };
         unsafe {
-            let bitmap = lib.FPDFBitmap_CreateEx(width as c_int, height as c_int, FPDF_BITMAP_BGRA, ptr::null_mut(), 0);
+            let bitmap = lib.FPDFBitmap_CreateEx(width as c_int, height as c_int, format, ptr::null_mut(), 0);
             if bitmap.is_null() {
                 return None;
             }
             lib.FPDFBitmap_FillRect(bitmap, 0, 0, width as c_int, height as c_int, 0xFFFF_FFFF);
             let rot = rotation.quarter_turns();
             let mut flags = FPDF_ANNOT;
+            if subpixel != 0 {
+                flags |= FPDF_LCD_TEXT;
+            }
             if rgba {
                 flags |= FPDF_REVERSE_BYTE_ORDER;
             }
@@ -907,6 +931,17 @@ impl<'d> Page<'d> {
                 out.extend_from_slice(row);
             }
             lib.FPDFBitmap_Destroy(bitmap);
+            if subpixel != 0 {
+                // The bitmap has no alpha: opaque. PDFium smooths for red-green-blue
+                // subpixels; for blue-green-red ones red and blue swap.
+                let (r, b) = if rgba { (0, 2) } else { (2, 0) };
+                for px in out.as_chunks_mut::<4>().0 {
+                    px[3] = 255;
+                    if subpixel == 2 {
+                        px.swap(r, b);
+                    }
+                }
+            }
             Some(out)
         }
     }

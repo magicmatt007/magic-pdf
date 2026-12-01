@@ -128,6 +128,9 @@ pub struct Settings {
     /// Preferred thumbnail width in points (several columns when the sidebar is wide).
     pub thumb_width: f32,
     pub night_mode: bool,
+    /// Text on pages drawn with colour smoothing (ClearType style). None: as the
+    /// system does (Windows' ClearType setting; off elsewhere).
+    pub subpixel_text: Option<bool>,
     pub dark_ui: bool,
     pub recent: Vec<PathBuf>,
     /// Stored as the author (/T) of new annotations.
@@ -180,6 +183,7 @@ impl Default for Settings {
             sidebar_width: 280.0,
             thumb_width: 150.0,
             night_mode: false,
+            subpixel_text: None,
             dark_ui: true,
             recent: Vec::new(),
             author: default_author(),
@@ -354,6 +358,57 @@ impl Settings {
 
 fn key(path: &Path) -> String {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().into_owned()
+}
+
+/// The system's text smoothing: Some(bgr) when it uses colour smoothing (ClearType
+/// on Windows, with the screen's subpixel order), None for grey smoothing.
+pub fn system_subpixel_text() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SPI_GETFONTSMOOTHING, SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+            SystemParametersInfoW,
+        };
+        const SPI_GETFONTSMOOTHINGTYPE: u32 = 0x200A;
+        const SPI_GETFONTSMOOTHINGORIENTATION: u32 = 0x2012;
+        const FE_FONTSMOOTHINGCLEARTYPE: u32 = 2;
+        const FE_FONTSMOOTHINGORIENTATIONBGR: u32 = 0;
+        let get = |action: u32| -> Option<u32> {
+            let mut v: u32 = 0;
+            unsafe {
+                SystemParametersInfoW(
+                    SYSTEM_PARAMETERS_INFO_ACTION(action),
+                    0,
+                    Some(&mut v as *mut u32 as *mut core::ffi::c_void),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                )
+            }
+            .ok()?;
+            Some(v)
+        };
+        let smoothing = get(SPI_GETFONTSMOOTHING.0)? != 0;
+        let cleartype = get(SPI_GETFONTSMOOTHINGTYPE)? == FE_FONTSMOOTHINGCLEARTYPE;
+        if smoothing && cleartype {
+            return Some(get(SPI_GETFONTSMOOTHINGORIENTATION) == Some(FE_FONTSMOOTHINGORIENTATIONBGR));
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+impl Settings {
+    /// How text on pages is smoothed (see `subpixel_text`): Some(bgr) for colour
+    /// smoothing.
+    pub fn subpixel_order(&self) -> Option<bool> {
+        match self.subpixel_text {
+            Some(false) => None,
+            Some(true) => Some(system_subpixel_text().unwrap_or(false)),
+            None => system_subpixel_text(),
+        }
+    }
 }
 
 #[cfg(test)]
