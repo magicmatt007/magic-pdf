@@ -74,8 +74,8 @@ pub struct CommentFilter {
     pub text: String,
     pub kind: Option<AnnotKind>,
     pub author: Option<String>,
-    /// "" lists comments without a status.
-    pub status: Option<String>,
+    /// The review statuses to list ("" for comments without one); empty lists all.
+    pub statuses: std::collections::BTreeSet<String>,
     /// Only annotations someone wrote a comment on (or replied to).
     pub with_comment: bool,
 }
@@ -94,7 +94,7 @@ impl CommentFilter {
             || a.replies.iter().chain(&a.other_replies).any(|r| r.text.to_lowercase().contains(&text)))
             && self.kind.is_none_or(|k| k == a.kind)
             && self.author.as_ref().is_none_or(|w| *w == a.author)
-            && self.status.as_ref().is_none_or(|s| s == status)
+            && (self.statuses.is_empty() || self.statuses.contains(status))
             && (!self.with_comment || has_comment(a))
     }
 }
@@ -1015,9 +1015,11 @@ mod tests {
         f.text = "V2".into();
         assert!(f.matches(&a) && f.matches(&b), "searches replies too");
         f.text.clear();
-        f.status = Some(String::new());
+        f.statuses = [String::new()].into();
         assert!(!f.matches(&a) && f.matches(&b), "no status");
-        f.status = Some("Accepted".into());
+        f.statuses.insert("Accepted".into());
+        assert!(f.matches(&a) && f.matches(&b), "either status");
+        f.statuses.remove("");
         f.author = Some("Ann".into());
         assert!(f.matches(&a) && !f.matches(&b));
         f.kind = Some(AnnotKind::Highlight);

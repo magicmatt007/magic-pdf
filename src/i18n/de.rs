@@ -369,6 +369,7 @@ pub static TEXTS: &[(&str, &str)] = &[
     ("All types", "Alle Arten"),
     ("All", "Alle"),
     ("Anyone", "Alle Autoren"),
+    ("{n} statuses", "{n} Status"),
     ("Any status", "Jeder Status"),
     ("No status", "Ohne Status"),
     ("Status: {status}", "Status: {status}"),
