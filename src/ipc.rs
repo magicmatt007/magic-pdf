@@ -122,53 +122,98 @@ fn random_token() -> String {
 }
 
 fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n")
+    // A carriage return too: it would be taken for part of the line end.
+    s.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r")
 }
 
-fn unescape(s: &str) -> String {
-    let mut out = String::new();
+/// A path for a request line. Linux and macOS file names are bytes that need not be
+/// UTF-8 (names from older systems or archives); those bytes are sent as `\xHH`.
+fn escape_path(p: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut out = String::new();
+        for chunk in p.as_os_str().as_bytes().utf8_chunks() {
+            out += &escape(chunk.valid());
+            for b in chunk.invalid() {
+                out += &format!("\\x{b:02x}");
+            }
+        }
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        escape(&p.to_string_lossy())
+    }
+}
+
+fn unescape_bytes(s: &str) -> Vec<u8> {
+    let mut out = Vec::new();
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
         if c == '\\' {
             match chars.next() {
-                Some('t') => out.push('\t'),
-                Some('n') => out.push('\n'),
-                Some(other) => out.push(other),
+                Some('t') => out.push(b'\t'),
+                Some('n') => out.push(b'\n'),
+                Some('r') => out.push(b'\r'),
+                Some('x') => {
+                    let hex: String = chars.by_ref().take(2).collect();
+                    out.extend(u8::from_str_radix(&hex, 16).ok());
+                }
+                Some(other) => out.extend(other.encode_utf8(&mut [0; 4]).as_bytes()),
                 None => {}
             }
         } else {
-            out.push(c);
+            out.extend(c.encode_utf8(&mut [0; 4]).as_bytes());
         }
     }
     out
 }
 
-/// Encodes a request as one line: `<token>\t<COMMAND>\t<args…>`.
+fn unescape(s: &str) -> String {
+    String::from_utf8_lossy(&unescape_bytes(s)).into_owned()
+}
+
+fn unescape_path(s: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(unescape_bytes(s)))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(unescape(s))
+    }
+}
+
+/// Encodes a request as one line: `<token>\t<COMMAND>\t<args…>` (the arguments
+/// escaped already).
 fn encode(token: &str, command: &str, args: &[String]) -> String {
     let mut line = format!("{token}\t{command}");
     for a in args {
         line.push('\t');
-        line += &escape(a);
+        line += a;
     }
     line.push('\n');
     line
 }
 
+/// Splits a request line; the arguments are still escaped.
 fn decode(line: &str) -> (String, String, Vec<String>) {
     let mut parts = line.trim_end_matches(['\r', '\n']).split('\t');
     let token = parts.next().unwrap_or_default().to_string();
     let command = parts.next().unwrap_or_default().to_string();
-    (token, command, parts.map(unescape).collect())
+    (token, command, parts.map(str::to_string).collect())
 }
 
 fn parse_message(command: &str, args: &[String]) -> Option<Message> {
     match (command, args) {
-        ("OPEN", [path]) => Some(Message::Open(PathBuf::from(path))),
+        ("OPEN", [path]) => Some(Message::Open(unescape_path(path))),
         ("TAKE", [file, original, page, dirty]) => Some(Message::Take(TabTransfer {
-            file: PathBuf::from(file),
-            original: PathBuf::from(original),
-            page: page.parse().ok()?,
-            dirty: dirty == "1",
+            file: unescape_path(file),
+            original: unescape_path(original),
+            page: unescape(page).parse().ok()?,
+            dirty: unescape(dirty) == "1",
         })),
         _ => None,
     }
@@ -176,12 +221,12 @@ fn parse_message(command: &str, args: &[String]) -> Option<Message> {
 
 fn message_args(m: &Message) -> (&'static str, Vec<String>) {
     match m {
-        Message::Open(p) => ("OPEN", vec![p.to_string_lossy().into_owned()]),
+        Message::Open(p) => ("OPEN", vec![escape_path(p)]),
         Message::Take(t) => (
             "TAKE",
             vec![
-                t.file.to_string_lossy().into_owned(),
-                t.original.to_string_lossy().into_owned(),
+                escape_path(&t.file),
+                escape_path(&t.original),
                 t.page.to_string(),
                 if t.dirty { "1" } else { "0" }.to_string(),
             ],
@@ -384,6 +429,21 @@ mod tests {
         assert_eq!(parse_message(&command, &back), Some(Message::Take(t)));
         let info = WindowInfo { rect: Some([10.0, 20.0, 800.0, 600.0]), title: "a\tb — magic-pdf".into() };
         assert_eq!(parse_window(&format_window(&info)), info);
+        // A carriage return at the end of a file name (allowed on Linux and macOS).
+        let open = Message::Open(PathBuf::from("/tmp/odd name\r"));
+        let (cmd, args) = message_args(&open);
+        let (_, command, back) = decode(&encode("secret", cmd, &args));
+        assert_eq!(parse_message(&command, &back), Some(open));
+        // A file name that is not UTF-8 (Linux, macOS) arrives unchanged.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let latin1 = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/Bericht \xe4 \\x41.pdf"));
+            let open = Message::Open(latin1);
+            let (cmd, args) = message_args(&open);
+            let (_, command, back) = decode(&encode("secret", cmd, &args));
+            assert_eq!(parse_message(&command, &back), Some(open));
+        }
         let none = WindowInfo { rect: None, title: String::new() };
         assert_eq!(parse_window(&format_window(&none)), none);
     }

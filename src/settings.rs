@@ -240,6 +240,45 @@ fn merge3(base: &toml::Value, mine: &toml::Value, disk: &toml::Value) -> toml::V
     }
 }
 
+/// The recent and pinned files are lists that every window adds to: merged item by
+/// item, so a file opened (or pinned, or removed) in one window is not undone by
+/// another window that opened a different file meanwhile.
+fn merge_file_lists(base: &toml::Value, mine: &toml::Value, disk: &toml::Value, merged: &mut toml::Value) {
+    use toml::Value;
+    let list = |v: &toml::Value, key: &str| -> Vec<Value> {
+        v.get(key).and_then(Value::as_array).cloned().unwrap_or_default()
+    };
+    let lists = ["recent", "pinned"];
+    for key in lists {
+        let (b, m, d) = (list(base, key), list(mine, key), list(disk, key));
+        if m == b || d == b {
+            // Changed on one side only: merge3 took that side's list.
+            continue;
+        }
+        // This window's list, without what the other windows removed (unless this
+        // window put it back on top), plus what they added, where they put it.
+        let mut out: Vec<Value> = m
+            .iter()
+            .filter(|v| d.contains(v) || !b.contains(v) || (m.first() == Some(*v) && b.first() != Some(*v)))
+            .cloned()
+            .collect();
+        for (i, v) in d.iter().enumerate() {
+            if !b.contains(v) && !out.contains(v) {
+                out.insert(i.min(out.len()), v.clone());
+            }
+        }
+        if let Some(table) = merged.as_table_mut() {
+            table.insert(key.to_string(), Value::Array(out));
+        }
+    }
+    // A file is either pinned or recent; pinning wins.
+    let pinned = list(merged, "pinned");
+    if let Some(Value::Array(recent)) = merged.as_table_mut().and_then(|t| t.get_mut("recent")) {
+        recent.retain(|v| !pinned.contains(v));
+        recent.truncate(MAX_RECENT);
+    }
+}
+
 fn config_path() -> Option<PathBuf> {
     directories::ProjectDirs::from("", "", "magic-pdf").map(|d| d.config_dir().join("settings.toml"))
 }
@@ -293,7 +332,11 @@ impl Settings {
             let disk =
                 std::fs::read_to_string(path).ok().and_then(|t| t.parse::<toml::Table>().ok()).map(toml::Value::Table);
             let merged = match (&self.base, disk) {
-                (Some(base), Some(disk)) => merge3(base, &mine, &disk),
+                (Some(base), Some(disk)) => {
+                    let mut merged = merge3(base, &mine, &disk);
+                    merge_file_lists(base, &mine, &disk, &mut merged);
+                    merged
+                }
                 _ => mine,
             };
             // Per process, so two windows saving at once cannot mix their files.
@@ -444,6 +487,40 @@ mod tests {
         let _ = Settings::load_from(&path);
         assert!(path.with_extension("toml.bad").exists());
         assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn files_opened_in_two_windows_both_stay_in_the_recent_list() {
+        let dir = std::env::temp_dir().join(format!("magic-pdf-settings-recent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.toml");
+        let mut first = Settings::default();
+        first.add_recent(Path::new("/old.pdf"));
+        first.add_recent(Path::new("/gone.pdf"));
+        first.save_to(&path);
+        // Two windows with the same recent files.
+        let mut a = Settings::load_from(&path);
+        let mut b = Settings::load_from(&path);
+        a.add_recent(Path::new("/a.pdf"));
+        a.forget_recent(Path::new("/gone.pdf"));
+        a.save_to(&path);
+        b.add_recent(Path::new("/b.pdf"));
+        b.save_to(&path);
+        let now = Settings::load_from(&path);
+        let names: Vec<_> = now.recent.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["/a.pdf", "/b.pdf", "/old.pdf"], "both windows' files kept, the removed one gone");
+        // A file pinned in one window while the other opens another file.
+        let mut a = Settings::load_from(&path);
+        let mut b = Settings::load_from(&path);
+        a.toggle_pin(Path::new("/old.pdf"));
+        a.save_to(&path);
+        b.add_recent(Path::new("/c.pdf"));
+        b.save_to(&path);
+        let now = Settings::load_from(&path);
+        assert_eq!(now.pinned, vec![PathBuf::from("/old.pdf")]);
+        assert!(!now.recent.iter().any(|p| p == Path::new("/old.pdf")), "pinned files are not in the recent list");
+        assert_eq!(now.recent[0], Path::new("/c.pdf"));
         std::fs::remove_dir_all(dir).ok();
     }
 

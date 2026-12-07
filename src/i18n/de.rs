@@ -19,7 +19,6 @@ pub static TEXTS: &[(&str, &str)] = &[
     ("Install", "Installieren"),
     ("Open download page", "Download-Seite öffnen"),
     ("Skip this version", "Diese Version überspringen"),
-    ("{file} is already open in this window.", "{file} ist in diesem Fenster bereits offen."),
     ("Could not move the tab: {e}", "Der Tab konnte nicht verschoben werden: {e}"),
     ("PDF documents", "PDF-Dokumente"),
     ("Sent {n} page(s) to the printer", "{n} Seite(n) an den Drucker gesendet"),
