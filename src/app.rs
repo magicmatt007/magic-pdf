@@ -458,8 +458,9 @@ impl App {
             // Another window already shows them.
             && crate::ipc::peers().is_empty();
         if restore {
-            let (files, active) = (app.settings.session.clone(), app.settings.session_active);
-            for f in files.iter().filter(|f| f.exists()) {
+            let (files, active) =
+                session_to_restore(&app.settings.session, app.settings.session_active, |f| f.exists());
+            for f in &files {
                 app.open(f);
             }
             app.active = active.min(app.tabs.len().saturating_sub(1));
@@ -681,8 +682,9 @@ impl App {
     /// Opens a tab handed over from another window.
     fn take(&mut self, t: crate::ipc::TabTransfer) {
         let original = simplify_path(t.original.clone());
-        if self.tabs.iter().any(|tab| tab.path == original) {
-            self.error = Some(tf("{file} is already open in this window.", &[("file", &original.display())]));
+        // The other window has closed its tab already: what it sent must not be lost.
+        if let Some(i) = tab_to_show_instead(self.tabs.iter().map(|tab| tab.path.as_path()), &original, &t) {
+            self.active = i;
             return;
         }
         let id = self.next_id;
@@ -4349,6 +4351,30 @@ fn release_notes(ui: &mut Ui, blocks: &[crate::update::NoteBlock], width: f32) {
     }
 }
 
+/// A tab moved here for a file already open in this window: the open tab is shown
+/// instead if the moved one has no unsaved changes. With changes it is opened as
+/// another tab (the window it came from has closed it, so they would be lost).
+fn tab_to_show_instead<'a>(
+    open: impl Iterator<Item = &'a Path>,
+    original: &Path,
+    t: &crate::ipc::TabTransfer,
+) -> Option<usize> {
+    let changed = t.dirty || t.file != t.original;
+    if changed {
+        return None;
+    }
+    open.into_iter().position(|p| p == original)
+}
+
+/// The files of last time's session that still exist, and which of them was active.
+fn session_to_restore(files: &[PathBuf], active: usize, exists: impl Fn(&Path) -> bool) -> (Vec<PathBuf>, usize) {
+    let kept: Vec<PathBuf> = files.iter().filter(|f| exists(f)).cloned().collect();
+    // Counted among the files kept: those before it (or the one before it if it is gone).
+    let before = files.iter().take(active).filter(|f| exists(f)).count();
+    let active_kept = files.get(active).is_some_and(|f| exists(f));
+    (kept, if active_kept { before } else { before.saturating_sub(1) })
+}
+
 /// On Windows, `canonicalize` returns `\\?\C:\…` and `\\?\UNC\…` paths; show and
 /// store the familiar `C:\…` and `\\server\share\…` forms instead (Explorer and other
 /// programs do not all accept the verbatim ones).
@@ -4780,6 +4806,37 @@ mod tests {
         );
         assert_eq!(recent_entries(&s, "lease").0.len(), 1, "pinned files are searched too");
         assert!(recent_entries(&s, "nothing").0.is_empty());
+    }
+
+    #[test]
+    fn a_moved_tab_with_changes_is_never_dropped() {
+        let open = [PathBuf::from("/a.pdf"), PathBuf::from("/b.pdf")];
+        let paths = || open.iter().map(PathBuf::as_path);
+        let moved = |dirty, file: &str| crate::ipc::TabTransfer {
+            file: file.into(),
+            original: "/b.pdf".into(),
+            page: 0,
+            dirty,
+        };
+        // Already open and nothing changed: that tab is shown.
+        assert_eq!(tab_to_show_instead(paths(), Path::new("/b.pdf"), &moved(false, "/b.pdf")), Some(1));
+        // Unsaved changes (in a temporary copy): opened as a tab of its own.
+        assert_eq!(tab_to_show_instead(paths(), Path::new("/b.pdf"), &moved(true, "/tmp/move-b.pdf")), None);
+        // Not open here.
+        assert_eq!(tab_to_show_instead(paths(), Path::new("/c.pdf"), &moved(false, "/c.pdf")), None);
+    }
+
+    #[test]
+    fn the_active_file_of_last_time_stays_active_when_others_are_gone() {
+        let files: Vec<PathBuf> = ["/a.pdf", "/b.pdf", "/c.pdf"].iter().map(PathBuf::from).collect();
+        let exists = |f: &Path| f != Path::new("/a.pdf");
+        let (kept, active) = session_to_restore(&files, 1, exists);
+        assert_eq!(kept[active], Path::new("/b.pdf"), "b was active, not c");
+        // The active file itself is gone: the one before it.
+        let (kept, active) = session_to_restore(&files, 1, |f| f != Path::new("/b.pdf"));
+        assert_eq!(kept[active], Path::new("/a.pdf"));
+        let (kept, active) = session_to_restore(&files, 0, |_| false);
+        assert!(kept.is_empty() && active == 0);
     }
 
     fn key(key: Key, modifiers: Modifiers) -> egui::Event {

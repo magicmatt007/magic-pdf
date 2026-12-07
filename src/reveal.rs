@@ -58,7 +58,9 @@ fn reveal(path: &Path) -> std::io::Result<()> {
 fn file_uri(path: &Path) -> String {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut out = String::from("file://");
-    for b in abs.to_string_lossy().bytes() {
+    // The bytes as they are: names in an older encoding than UTF-8 must stay intact.
+    use std::os::unix::ffi::OsStrExt;
+    for &b in abs.as_os_str().as_bytes() {
         if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
             out.push(b as char);
         } else {
@@ -78,5 +80,9 @@ mod tests {
             file_uri(Path::new("/home/me/a b,c/Bericht ä.pdf")),
             "file:///home/me/a%20b%2Cc/Bericht%20%C3%A4.pdf"
         );
+        // Names in an older encoding (not UTF-8) keep their bytes.
+        use std::os::unix::ffi::OsStrExt;
+        let latin1 = Path::new(std::ffi::OsStr::from_bytes(b"/home/me/Bericht \xe4.pdf"));
+        assert_eq!(file_uri(latin1), "file:///home/me/Bericht%20%E4.pdf");
     }
 }
