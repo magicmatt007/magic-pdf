@@ -726,18 +726,36 @@ fn comments(ui: &mut Ui, tab: &mut DocTab, author: &str) {
                     ui.selectable_value(&mut f.author, Some(a.clone()), a);
                 }
             });
+        // Any combination of statuses: the list stays open while they are ticked.
+        let shown = match f.statuses.len() {
+            0 => t("Any status").to_string(),
+            1 => match f.statuses.first().map(String::as_str) {
+                Some("") => t("No status").to_string(),
+                Some(s) => status_name(s).to_string(),
+                None => String::new(),
+            },
+            n => tf("{n} statuses", &[("n", &n)]),
+        };
         egui::ComboBox::from_id_salt(("filter_status", tab.id))
-            .selected_text(match f.status.as_deref() {
-                None => t("Any status"),
-                Some("") => t("No status"),
-                Some(s) => status_name(s),
-            })
+            .selected_text(shown)
             .width(90.0)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut f.status, None, t("Any status"));
-                ui.selectable_value(&mut f.status, Some(String::new()), t("No status"));
-                for s in &STATUSES[1..] {
-                    ui.selectable_value(&mut f.status, Some(s.to_string()), status_name(s));
+                if ui.selectable_label(f.statuses.is_empty(), t("Any status")).clicked() {
+                    f.statuses.clear();
+                }
+                ui.separator();
+                let names =
+                    std::iter::once(("", t("No status"))).chain(STATUSES[1..].iter().map(|s| (*s, status_name(s))));
+                for (status, name) in names {
+                    let mut on = f.statuses.contains(status);
+                    if ui.checkbox(&mut on, name).changed() {
+                        if on {
+                            f.statuses.insert(status.to_string());
+                        } else {
+                            f.statuses.remove(status);
+                        }
+                    }
                 }
             });
         ui.checkbox(&mut f.with_comment, t("With comment"))

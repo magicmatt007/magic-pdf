@@ -184,7 +184,7 @@ impl Default for Settings {
             thumb_width: 150.0,
             night_mode: false,
             subpixel_text: None,
-            dark_ui: true,
+            dark_ui: false,
             recent: Vec::new(),
             author: default_author(),
             annot_style: AnnotStyle::default(),
