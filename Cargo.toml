@@ -71,9 +71,6 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 ] }
 
 [target.'cfg(windows)'.dependencies]
-# Windows draws with Direct3D (wgpu): creating an OpenGL context took some 20 s on
-# some machines.
-eframe = { version = "0.37", default-features = false, features = ["wgpu"] }
 # Explorer's "Open" for any number of files: a COM command handler (explorer_verb.rs).
 windows = { version = "0.62", features = [
     "Win32_Foundation",

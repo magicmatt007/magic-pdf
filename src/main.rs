@@ -28,10 +28,8 @@ mod view;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-/// Command line: `magic-pdf [--new-window] [--at X,Y] [--take FILE ORIGINAL PAGE DIRTY]
-/// [--file-list LIST] [FILE…]`. `--take` and `--at` are used internally when a tab is
-/// dragged into a new window; `--file-list` names a file listing files to open, one per
-/// line (more than a command line holds, from Explorer).
+/// Command line: `magic-pdf [--new-window] [--at X,Y] [--take FILE ORIGINAL PAGE DIRTY] [FILE…]`.
+/// `--take` and `--at` are used internally when a tab is dragged into a new window.
 #[derive(Debug, Default, PartialEq)]
 pub struct Args {
     pub files: Vec<PathBuf>,
@@ -48,15 +46,6 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Args {
     while let Some(a) = it.next() {
         match a.to_str() {
             Some("--new-window") => out.new_window = true,
-            Some("--file-list") => {
-                if let Some(list) = it.next() {
-                    let list = PathBuf::from(list);
-                    if let Ok(text) = std::fs::read_to_string(&list) {
-                        out.files.extend(text.lines().filter(|l| !l.is_empty()).map(PathBuf::from));
-                    }
-                    let _ = std::fs::remove_file(list);
-                }
-            }
             Some(a) if a.eq_ignore_ascii_case("-Embedding") || a.eq_ignore_ascii_case("/Embedding") => {
                 out.embedding = true
             }
@@ -104,23 +93,7 @@ fn main() -> eframe::Result {
             Some(files) if !files.is_empty() => args.files = files,
             _ => return Ok(()),
         }
-        // This process serves Explorer (COM) and must not become the window: a
-        // window created here can wait for Explorer while Explorer waits for this
-        // process, until Windows gives up (some 20 s). It hands the files to a
-        // running window, or to a new magic-pdf, and ends.
         startup_log::mark(&format!("received {} file(s) from Explorer", args.files.len()));
-        let handed = hand_to_running_instance(&args.files);
-        startup_log::mark(if handed { "handed them to a running window" } else { "no running window took them" });
-        if !handed {
-            explorer_verb::start_window_process(&args.files);
-            startup_log::mark("started magic-pdf with them");
-        }
-        startup_log::write("startup-explorer-helper.log");
-        return Ok(());
-    }
-    #[cfg(windows)]
-    if let Ok(ms) = std::env::var(explorer_verb::HELPER_MS) {
-        startup_log::mark(&format!("Explorer's helper took {ms} ms to hand the files over"));
     }
     // Opening a PDF while magic-pdf runs adds a tab to that window instead.
     if !args.new_window && !args.files.is_empty() {
@@ -170,28 +143,13 @@ fn main() -> eframe::Result {
         // A tab dropped outside its window: open the new window there.
         viewport = viewport.with_position([x - 120.0, y - 60.0]).with_inner_size([1200.0, 800.0]);
     }
-    #[allow(unused_mut)]
-    let mut options = eframe::NativeOptions {
-        viewport,
-        window_builder: Some(Box::new(|viewport| {
-            startup_log::mark("event loop running; creating the window");
-            viewport
-        })),
-        ..Default::default()
-    };
-    // Windows draws with Direct3D (MAGIC_PDF_RENDERER=glow: OpenGL, for comparison).
-    #[cfg(windows)]
-    {
-        let glow = std::env::var("MAGIC_PDF_RENDERER").is_ok_and(|r| r.eq_ignore_ascii_case("glow"));
-        options.renderer = if glow { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu };
-        startup_log::mark(if glow { "drawing with OpenGL" } else { "drawing with Direct3D (wgpu)" });
-    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     startup_log::mark("creating the window");
     eframe::run_native(
         "magic-pdf",
         options,
         Box::new(move |cc| {
-            startup_log::mark("window and drawing ready");
+            startup_log::mark("window created");
             Ok(Box::new(app::App::new(cc, args)))
         }),
     )
@@ -215,12 +173,6 @@ mod tests {
         // from the command line.
         let a = parse_args(os(&["-Embedding"]));
         assert!(a.embedding && a.files.is_empty());
-        // Many files from Explorer: listed in a file, which is removed once read.
-        let list = std::env::temp_dir().join(format!("magic-pdf-list-{}", std::process::id()));
-        std::fs::write(&list, "C:\\a b\\x.pdf\n/y.pdf\n").unwrap();
-        let a = parse_args([OsString::from("--file-list"), list.clone().into_os_string(), "z.pdf".into()]);
-        assert_eq!(a.files, [PathBuf::from("C:\\a b\\x.pdf"), PathBuf::from("/y.pdf"), PathBuf::from("z.pdf")]);
-        assert!(!list.exists());
         let a = parse_args(os(&["--at", "100,200.5", "--take", "/tmp/x.pdf", "/home/y.pdf", "3", "1"]));
         assert_eq!(a.at, Some([100.0, 200.5]));
         assert!(a.new_window);
