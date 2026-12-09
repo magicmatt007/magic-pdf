@@ -156,3 +156,34 @@ impl IExecuteCommand_Impl for OpenVerb_Impl {
         Ok(())
     }
 }
+
+/// Set for the window process started by `start_window_process`: how long Explorer's
+/// helper took, in milliseconds (for the start-up log).
+pub const HELPER_MS: &str = "MAGIC_PDF_EXPLORER_HELPER_MS";
+
+/// Starts magic-pdf with `files` as a normal process (not serving Explorer) and lets
+/// it come to the front. Many files go in a list file: a command line holds 32767
+/// characters.
+pub fn start_window_process(files: &[PathBuf]) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut command = std::process::Command::new(exe);
+    let length: usize = files.iter().map(|f| f.as_os_str().len() + 3).sum();
+    if length > 24_000 {
+        let list = std::env::temp_dir().join(format!("magic-pdf-files-{}.txt", std::process::id()));
+        let text: String = files.iter().map(|f| format!("{}\n", f.display())).collect();
+        if std::fs::write(&list, text).is_err() {
+            return;
+        }
+        command.arg("--file-list").arg(list);
+    } else {
+        command.args(files);
+    }
+    let started = crate::startup_log::elapsed_ms();
+    command.env(HELPER_MS, started.to_string());
+    if let Ok(child) = command.spawn() {
+        // Explorer let this process come to the front; it passes that on.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id());
+        }
+    }
+}

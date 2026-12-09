@@ -9,6 +9,12 @@ static START: OnceLock<Instant> = OnceLock::new();
 static STEPS: Mutex<Vec<(u128, String)>> = Mutex::new(Vec::new());
 static WRITTEN: AtomicBool = AtomicBool::new(false);
 
+/// Milliseconds since the process started.
+#[allow(dead_code)] // used on Windows
+pub fn elapsed_ms() -> u128 {
+    START.get_or_init(Instant::now).elapsed().as_millis()
+}
+
 /// Notes a step of starting, with the time since the process started.
 pub fn mark(step: &str) {
     let ms = START.get_or_init(Instant::now).elapsed().as_millis();
