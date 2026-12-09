@@ -20,6 +20,7 @@ mod print;
 mod reveal;
 mod settings;
 mod sign_dialog;
+mod startup_log;
 mod theme;
 mod update;
 mod view;
@@ -79,6 +80,7 @@ fn hand_to_running_instance(files: &[PathBuf]) -> bool {
 }
 
 fn main() -> eframe::Result {
+    startup_log::mark("started");
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     #[allow(unused_mut)]
@@ -91,12 +93,14 @@ fn main() -> eframe::Result {
             Some(files) if !files.is_empty() => args.files = files,
             _ => return Ok(()),
         }
+        startup_log::mark(&format!("received {} file(s) from Explorer", args.files.len()));
     }
     // Opening a PDF while magic-pdf runs adds a tab to that window instead.
     if !args.new_window && !args.files.is_empty() {
         if hand_to_running_instance(&args.files) {
             return Ok(());
         }
+        startup_log::mark("no running window took the files");
         // Another magic-pdf is opening its window right now (several files opened at
         // once start one process each): wait for it and hand the files over.
         if !ipc::claim_startup() {
@@ -110,6 +114,7 @@ fn main() -> eframe::Result {
                     break;
                 }
             }
+            startup_log::mark("waited for another starting window");
         }
     }
 
@@ -139,7 +144,15 @@ fn main() -> eframe::Result {
         viewport = viewport.with_position([x - 120.0, y - 60.0]).with_inner_size([1200.0, 800.0]);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native("magic-pdf", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, args)))))
+    startup_log::mark("creating the window");
+    eframe::run_native(
+        "magic-pdf",
+        options,
+        Box::new(move |cc| {
+            startup_log::mark("window created");
+            Ok(Box::new(app::App::new(cc, args)))
+        }),
+    )
 }
 
 #[cfg(test)]
