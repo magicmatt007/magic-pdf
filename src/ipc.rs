@@ -14,6 +14,39 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(3);
+/// A running magic-pdf on this computer accepts at once; waiting longer only delays
+/// the start when an entry is left over.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Whether process `pid` still runs. Checked before contacting it: on Windows,
+/// connecting to a port nobody listens on takes about two seconds to fail.
+fn alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            // Running, but as someone else: not gone.
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code) != 0;
+        CloseHandle(handle);
+        !ok || code == STILL_ACTIVE as u32
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::kill(pid as i32, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = pid;
+        true
+    }
+}
 
 /// A tab handed over from another window.
 #[derive(Clone, Debug, PartialEq)]
@@ -79,6 +112,12 @@ fn claim_startup_in(dir: Option<PathBuf>) -> bool {
                 return true;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Left by a process that is gone: free at once, not after waiting.
+                let holder = std::fs::read_to_string(&path).ok().and_then(|p| p.trim().parse::<u32>().ok());
+                if holder.is_some_and(|pid| !alive(pid)) {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
                 let age = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
                 if age.is_some_and(|a| a < STARTUP_STALE) {
                     return false;
@@ -344,7 +383,7 @@ fn serve(listener: TcpListener, token: String, window: Arc<Mutex<WindowInfo>>, t
 
 fn request(peer: &Peer, command: &str, args: &[String]) -> std::io::Result<String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], peer.port));
-    let mut stream = TcpStream::connect_timeout(&addr, TIMEOUT)?;
+    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.write_all(encode(&peer.token, command, args).as_bytes())?;
     let mut reply = String::new();
@@ -399,6 +438,10 @@ fn peers_in(dir: Option<PathBuf>) -> Vec<Peer> {
             continue;
         };
         let peer = Peer { pid, port, token: token.to_string() };
+        if !alive(pid) {
+            let _ = std::fs::remove_file(e.path());
+            continue;
+        }
         // Alive if it answers; stale entries (crashed instances) are cleaned up.
         if peer.window().is_none() {
             let _ = std::fs::remove_file(e.path());
@@ -414,6 +457,30 @@ fn peers_in(dir: Option<PathBuf>) -> Vec<Peer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn processes_that_are_gone_are_skipped_at_once() {
+        assert!(alive(std::process::id()));
+        // A process that has finished.
+        let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
+            .args(if cfg!(windows) { &["/C", "exit"][..] } else { &[][..] })
+            .spawn()
+            .unwrap();
+        let gone = child.id();
+        child.wait().unwrap();
+        if cfg!(any(windows, target_os = "linux")) {
+            assert!(!alive(gone));
+            // Its start-up lock does not make the next start wait.
+            let dir = std::env::temp_dir().join(format!("magic-pdf-lock-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(STARTUP_LOCK), gone.to_string()).unwrap();
+            assert!(claim_startup_in(Some(dir.clone())), "a lock left by a finished process is free");
+            // One held by a running process is not.
+            assert!(!claim_startup_in(Some(dir.clone())));
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
 
     #[test]
     fn encoding_round_trip_with_awkward_paths() {

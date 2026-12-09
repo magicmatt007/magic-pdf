@@ -4112,6 +4112,7 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        crate::startup_log::first_frame();
         let ctx = ui.ctx().clone();
         self.cache.begin_frame();
         self.process_responses();
