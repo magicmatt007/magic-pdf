@@ -30,6 +30,11 @@ pub fn first_frame() {
         return;
     }
     mark("first frame drawn");
+    write("startup.log");
+}
+
+/// Writes the steps noted so far to `name` in magic-pdf's data folder.
+pub fn write(name: &str) {
     let Some(dir) = directories::ProjectDirs::from("", "", "magic-pdf").map(|d| d.data_local_dir().to_path_buf())
     else {
         return;
@@ -41,5 +46,5 @@ pub fn first_frame() {
         }
     }
     let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(dir.join("startup.log"), text);
+    let _ = std::fs::write(dir.join(name), text);
 }

@@ -108,10 +108,14 @@ fn main() -> eframe::Result {
         // window created here can wait for Explorer while Explorer waits for this
         // process, until Windows gives up (some 20 s). It hands the files to a
         // running window, or to a new magic-pdf, and ends.
-        if hand_to_running_instance(&args.files) {
-            return Ok(());
+        startup_log::mark(&format!("received {} file(s) from Explorer", args.files.len()));
+        let handed = hand_to_running_instance(&args.files);
+        startup_log::mark(if handed { "handed them to a running window" } else { "no running window took them" });
+        if !handed {
+            explorer_verb::start_window_process(&args.files);
+            startup_log::mark("started magic-pdf with them");
         }
-        explorer_verb::start_window_process(&args.files);
+        startup_log::write("startup-explorer-helper.log");
         return Ok(());
     }
     #[cfg(windows)]
@@ -166,13 +170,28 @@ fn main() -> eframe::Result {
         // A tab dropped outside its window: open the new window there.
         viewport = viewport.with_position([x - 120.0, y - 60.0]).with_inner_size([1200.0, 800.0]);
     }
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions {
+        viewport,
+        window_builder: Some(Box::new(|viewport| {
+            startup_log::mark("event loop running; creating the window");
+            viewport
+        })),
+        ..Default::default()
+    };
+    // Windows draws with Direct3D (MAGIC_PDF_RENDERER=glow: OpenGL, for comparison).
+    #[cfg(windows)]
+    {
+        let glow = std::env::var("MAGIC_PDF_RENDERER").is_ok_and(|r| r.eq_ignore_ascii_case("glow"));
+        options.renderer = if glow { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu };
+        startup_log::mark(if glow { "drawing with OpenGL" } else { "drawing with Direct3D (wgpu)" });
+    }
     startup_log::mark("creating the window");
     eframe::run_native(
         "magic-pdf",
         options,
         Box::new(move |cc| {
-            startup_log::mark("window created");
+            startup_log::mark("window and drawing ready");
             Ok(Box::new(app::App::new(cc, args)))
         }),
     )
