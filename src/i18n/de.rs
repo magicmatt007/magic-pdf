@@ -574,6 +574,8 @@ pub static TEXTS: &[(&str, &str)] = &[
     ("Replace all", "Alle ersetzen"),
     ("Replace text", "Text ersetzen"),
     ("Replace text…\tCtrl+H", "Text ersetzen…\tCtrl+H"),
+    ("Paste picture\tCtrl+V", "Bild einfügen\tCtrl+V"),
+    ("There is no picture on the clipboard", "In der Zwischenablage ist kein Bild"),
     ("Replace with", "Ersetzen durch"),
     ("Replaced: {n}", "Ersetzt: {n}"),
     (
