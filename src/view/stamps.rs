@@ -12,7 +12,7 @@ use crate::settings::{AnnotStyle, STAMPS, Settings, Signature};
 use crate::view::document_view::{format_pdf_date, rgb};
 
 /// Longest side of images stored in PDFs (larger pictures are scaled down).
-const MAX_IMAGE: u32 = 1600;
+pub const MAX_IMAGE: u32 = 1600;
 
 /// Loads a PNG or JPEG file as RGBA pixels for a stamp.
 pub fn load_image(path: &Path) -> Result<StampSpec, String> {

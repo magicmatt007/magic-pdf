@@ -129,6 +129,8 @@ pub struct App {
     /// Text put on the clipboard when an annotation was copied: pasting exactly this
     /// text pastes the annotation.
     annot_clip_text: Option<String>,
+    /// Edit > Paste picture asked for the clipboard: say so if it holds no picture.
+    picture_paste_asked: bool,
     /// Two documents shown side by side with their text differences.
     compare: Option<Comparison>,
     /// Document properties dialog (None: closed).
@@ -364,6 +366,7 @@ impl App {
             stamps: Default::default(),
             last_shape: Tool::Rect,
             annot_clip_text: None,
+            picture_paste_asked: false,
             compare: None,
             props_dialog: None,
             einvoices: HashMap::new(),
@@ -2537,7 +2540,30 @@ impl App {
                 _ => None,
             })
         });
+        let pasted_picture = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::PasteImage(img) => Some(img.clone()),
+                _ => None,
+            })
+        });
+        // Asked for from the menu: the clipboard's answer has come.
+        let asked = (pasted.is_some() || pasted_picture.is_some()) && std::mem::take(&mut self.picture_paste_asked);
+        if asked && pasted_picture.is_none() {
+            self.notice(t("There is no picture on the clipboard"));
+        }
+        let author = self.settings.author.clone();
+        let color = self.settings.annot_style.stamp_color;
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        // A picture (a screenshot, an image copied in another program): a picture
+        // stamp under the mouse, or in the middle of the current page.
+        if !typing
+            && tab.form_focus.is_none()
+            && let Some(img) = pasted_picture
+            && let Some(annot) = pasted_picture_annot(tab, &img, &author, color)
+        {
+            let page = annot.0;
+            tab.outbox.push(Request::AddAnnot { doc: tab.id, page, annot: annot.1 });
+        }
 
         if !typing
             && copy
@@ -2818,6 +2844,10 @@ impl App {
                     // From the menu: next to the original (or at the same place on this page).
                     let page = tab.current_page;
                     tab.outbox.push(Request::PasteAnnot { doc: tab.id, page, at: None });
+                }
+                if ui.add_enabled(has_tab, egui::Button::new(kb(t("Paste picture\tCtrl+V")))).clicked() {
+                    self.picture_paste_asked = true;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                 }
                 ui.separator();
                 if ui.add_enabled(has_tab, egui::Button::new(kb(t("Replace text…\tCtrl+H")))).clicked() {
@@ -4603,6 +4633,45 @@ fn short_title(title: &str) -> String {
 }
 
 /// The last two folders of a path, e.g. `…\datasheets\out` (whole if short).
+/// A pasted picture as a picture stamp: the page and the annotation. Under the mouse
+/// if it is over a page, else in the middle of the current page; at the size it has
+/// on screen (96 pixels per inch), at most 80 % of the page, large pictures scaled
+/// down as for picture stamps from files.
+fn pasted_picture_annot(
+    tab: &crate::document::DocTab,
+    img: &egui::ColorImage,
+    author: &str,
+    color: crate::engine::Rgb,
+) -> Option<(usize, crate::engine::NewAnnot)> {
+    use crate::engine::{AnnotKind, NewAnnot, PdfBox, StampSpec};
+    let [w, h] = img.size;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let rgba: Vec<u8> = img.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+    let picture = image::RgbaImage::from_raw(w as u32, h as u32, rgba)?;
+    let picture = image::DynamicImage::ImageRgba8(picture);
+    let max = crate::view::stamps::MAX_IMAGE;
+    let picture = if picture.width().max(picture.height()) > max { picture.thumbnail(max, max) } else { picture };
+    let picture = picture.to_rgba8();
+    let (page, at) = match tab.hover_pdf {
+        Some((page, (x, y))) => (page, Some((x, y))),
+        None => (tab.current_page, None),
+    };
+    let geom = tab.geoms.get(&page)?;
+    let (pw, ph) = geom.size;
+    let at = at.unwrap_or((geom.origin.0 + pw / 2.0, geom.origin.1 + ph / 2.0));
+    // Points at 96 pixels per inch, fitted into 80 % of the page.
+    let (mut sw, mut sh) = (w as f32 * 0.75, h as f32 * 0.75);
+    let fit = (0.8 * pw / sw).min(0.8 * ph / sh).min(1.0);
+    (sw, sh) = (sw * fit, sh * fit);
+    let rect = PdfBox { left: at.0 - sw / 2.0, bottom: at.1 - sh / 2.0, right: at.0 + sw / 2.0, top: at.1 + sh / 2.0 };
+    let mut annot = NewAnnot::new(AnnotKind::Stamp, rect, color);
+    annot.stamp = Some(StampSpec::Image { width: picture.width(), height: picture.height(), rgba: picture.into_raw() });
+    annot.author = author.to_string();
+    Some((page, annot))
+}
+
 /// `path` shortened from the start to fit `width` points: "…\\Review\\file.pdf".
 fn fit_path(ui: &Ui, path: &Path, width: f32) -> String {
     let font = egui::TextStyle::Body.resolve(ui.style());
@@ -4775,6 +4844,35 @@ fn proc_status(key: &str) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pasted_pictures_become_stamps_of_a_sensible_size() {
+        use crate::engine::{PageGeom, Rotation, StampSpec};
+        let mut tab =
+            crate::document::DocTab::new(1, PathBuf::from("t.pdf"), crate::view::layout::LayoutMode::SinglePage, None);
+        tab.geoms.insert(0, PageGeom { size: (600.0, 800.0), origin: (0.0, 0.0), rotation: Rotation::R0 });
+        let picture = |w, h| egui::ColorImage::filled([w, h], egui::Color32::from_rgb(200, 30, 30));
+        // A screenshot: its size on screen, in the middle of the page.
+        let (page, a) = pasted_picture_annot(&tab, &picture(400, 300), "Ann", [0, 0, 0]).unwrap();
+        assert_eq!(page, 0);
+        let r = a.rect;
+        assert_eq!((r.right - r.left, r.top - r.bottom), (300.0, 225.0));
+        assert_eq!(((r.left + r.right) / 2.0, (r.bottom + r.top) / 2.0), (300.0, 400.0));
+        assert_eq!(a.author, "Ann");
+        let Some(StampSpec::Image { width, height, rgba }) = &a.stamp else { panic!() };
+        assert_eq!((*width, *height), (400, 300));
+        assert_eq!(&rgba[..4], &[200, 30, 30, 255]);
+        // A large picture: within 80 % of the page, its pixels scaled down.
+        let (_, a) = pasted_picture_annot(&tab, &picture(4000, 3000), "Ann", [0, 0, 0]).unwrap();
+        let r = a.rect;
+        assert!((r.right - r.left - 480.0).abs() < 0.01 && r.top - r.bottom <= 640.0, "{r:?}");
+        let Some(StampSpec::Image { width, .. }) = &a.stamp else { panic!() };
+        assert_eq!(*width, crate::view::stamps::MAX_IMAGE);
+        // Under the mouse when it is over a page.
+        tab.hover_pdf = Some((0, (100.0, 700.0)));
+        let (_, a) = pasted_picture_annot(&tab, &picture(40, 40), "Ann", [0, 0, 0]).unwrap();
+        assert_eq!(((a.rect.left + a.rect.right) / 2.0, (a.rect.bottom + a.rect.top) / 2.0), (100.0, 700.0));
+    }
+
     use super::*;
 
     #[test]

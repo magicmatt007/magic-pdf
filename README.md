@@ -26,7 +26,8 @@ Built with Rust, [egui](https://github.com/emilk/egui) and Google's
   directly on the page (bold, italic, underline, strikethrough, colours and sizes per
   word, alignment; Ctrl+B/I/U; stored as standard PDF rich text), freehand drawing,
   rectangles and ellipses (with separate fill colours), lines and arrows (Shift: 45° steps), polygons and clouds, stamps
-  (built-in, own texts with name and date, pictures) and signatures (drawn or from a
+  (built-in, own texts with name and date, pictures, or a picture pasted with Ctrl+V)
+  and signatures (drawn or from a
   picture); any colour (70-colour palette, recent colours, custom colour or
   hex code), line widths; copy and paste annotations (also between tabs)
 - Comments: a Comments sidebar with search and filters by type, author and status,
