@@ -129,8 +129,9 @@ pub struct App {
     /// Text put on the clipboard when an annotation was copied: pasting exactly this
     /// text pastes the annotation.
     annot_clip_text: Option<String>,
-    /// Edit > Paste picture asked for the clipboard: say so if it holds no picture.
-    picture_paste_asked: bool,
+    /// When Edit > Paste picture asked for the clipboard: its answer is awaited, to
+    /// say so if it holds no picture (an empty clipboard gives no answer at all).
+    picture_paste_asked: Option<f64>,
     /// Two documents shown side by side with their text differences.
     compare: Option<Comparison>,
     /// Document properties dialog (None: closed).
@@ -366,7 +367,7 @@ impl App {
             stamps: Default::default(),
             last_shape: Tool::Rect,
             annot_clip_text: None,
-            picture_paste_asked: false,
+            picture_paste_asked: None,
             compare: None,
             props_dialog: None,
             einvoices: HashMap::new(),
@@ -2546,10 +2547,19 @@ impl App {
                 _ => None,
             })
         });
-        // Asked for from the menu: the clipboard's answer has come.
-        let asked = (pasted.is_some() || pasted_picture.is_some()) && std::mem::take(&mut self.picture_paste_asked);
-        if asked && pasted_picture.is_none() {
-            self.notice(t("There is no picture on the clipboard"));
+        // Asked for from the menu: the clipboard's answer, or none within half a second
+        // (an empty clipboard), ends the wait.
+        if let Some(asked) = self.picture_paste_asked {
+            let now = ctx.input(|i| i.time);
+            let answered = pasted.is_some() || pasted_picture.is_some();
+            if answered || now - asked > 0.5 {
+                self.picture_paste_asked = None;
+                if pasted_picture.is_none() {
+                    self.notice(t("There is no picture on the clipboard"));
+                }
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
         }
         let author = self.settings.author.clone();
         let color = self.settings.annot_style.stamp_color;
@@ -2846,7 +2856,7 @@ impl App {
                     tab.outbox.push(Request::PasteAnnot { doc: tab.id, page, at: None });
                 }
                 if ui.add_enabled(has_tab, egui::Button::new(kb(t("Paste picture\tCtrl+V")))).clicked() {
-                    self.picture_paste_asked = true;
+                    self.picture_paste_asked = Some(ui.ctx().input(|i| i.time));
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                 }
                 ui.separator();
