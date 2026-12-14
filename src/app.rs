@@ -222,7 +222,8 @@ enum MoveTarget {
 #[derive(Clone, Debug, PartialEq)]
 enum TabDrop {
     Stay,
-    /// Move the tab to this position in the tab bar.
+    /// Move the tab into this gap of the tab bar (0: before the first tab, the
+    /// number of tabs: after the last), counted with the dragged tab in its place.
     Reorder(usize),
     /// Over another magic-pdf window (index into the peer list).
     Peer(usize),
@@ -271,11 +272,12 @@ fn decide_tab_drop(
     let global = origin.map(|o| o + p.to_vec2());
     if window.contains(p) {
         // The whole width of the tab bar counts (dropping right of the last tab moves
-        // the tab to the end).
+        // the tab to the end). The gap is counted among the tabs as they are, the
+        // dragged one included.
         let tabs = tab_rects.iter().fold(egui::Rect::NOTHING, |a, r| a.union(*r));
         if (tabs.top() - 12.0..=tabs.bottom() + 12.0).contains(&p.y) {
-            let index = tab_rects.iter().position(|r| p.x < r.center().x).unwrap_or(tab_rects.len().saturating_sub(1));
-            return TabDrop::Reorder(index);
+            let gap = tab_rects.iter().position(|r| p.x < r.center().x).unwrap_or(tab_rects.len());
+            return TabDrop::Reorder(gap);
         }
         if p.y > tabs.bottom() + TAB_DETACH_DISTANCE {
             return TabDrop::NewWindow(global.map(|g| [g.x, g.y]));
@@ -290,6 +292,19 @@ fn decide_tab_drop(
         return TabDrop::Peer(i);
     }
     TabDrop::NewWindow(global.map(|g| [g.x, g.y]))
+}
+
+/// Moves the tab at `from` to the gap a drop landed in ([`TabDrop::Reorder`]).
+/// Returns its new index.
+fn move_tab_to_gap<T>(tabs: &mut Vec<T>, from: usize, gap: usize) -> usize {
+    if from >= tabs.len() {
+        return from;
+    }
+    // Gaps right of the tab shift by one once it is taken out.
+    let to = if gap > from { gap - 1 } else { gap }.min(tabs.len() - 1);
+    let tab = tabs.remove(from);
+    tabs.insert(to, tab);
+    to
 }
 
 type PrintResult = Result<String, String>;
@@ -3586,12 +3601,7 @@ impl App {
         let peer_rects: Vec<Option<[f32; 4]>> = peers.iter().map(|p| p.window().and_then(|w| w.rect)).collect();
         match decide_tab_drop(pointer, window, origin, tab_rects, &peer_rects) {
             TabDrop::Stay => {}
-            TabDrop::Reorder(j) if j != i => {
-                let tab = self.tabs.remove(i);
-                self.tabs.insert(j, tab);
-                self.active = j;
-            }
-            TabDrop::Reorder(_) => {}
+            TabDrop::Reorder(gap) => self.active = move_tab_to_gap(&mut self.tabs, i, gap),
             TabDrop::Peer(p) => *move_to = Some((tab.id, MoveTarget::Peer(peers[p].clone()))),
             TabDrop::NewWindow(at) => *move_to = Some((tab.id, MoveTarget::NewWindow(at))),
         }
@@ -4962,6 +4972,38 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_dropped_between_two_others_lands_between_them() {
+        use egui::{Rect, pos2, vec2};
+        let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 800.0));
+        let tabs = [
+            Rect::from_min_size(pos2(10.0, 50.0), vec2(100.0, 20.0)),
+            Rect::from_min_size(pos2(120.0, 50.0), vec2(100.0, 20.0)),
+            Rect::from_min_size(pos2(230.0, 50.0), vec2(100.0, 20.0)),
+        ];
+        let drop = |from: usize, x: f32| {
+            let mut order = vec!["A", "B", "C"];
+            let TabDrop::Reorder(gap) = decide_tab_drop(Some(pos2(x, 60.0)), window, None, &tabs, &[]) else {
+                panic!("not a reorder")
+            };
+            let at = move_tab_to_gap(&mut order, from, gap);
+            assert_eq!(order[at], ["A", "B", "C"][from]);
+            order.concat()
+        };
+        // A dragged to the right: between B and C, after C, or back where it was.
+        assert_eq!(drop(0, 200.0), "BAC");
+        assert_eq!(drop(0, 300.0), "BCA");
+        assert_eq!(drop(0, 900.0), "BCA");
+        assert_eq!(drop(0, 140.0), "ABC");
+        // C dragged to the left: before A, between A and B, or back where it was.
+        assert_eq!(drop(2, 20.0), "CAB");
+        assert_eq!(drop(2, 150.0), "ACB");
+        assert_eq!(drop(2, 250.0), "ABC");
+        // B dropped just left or right of itself stays.
+        assert_eq!(drop(1, 100.0), "ABC");
+        assert_eq!(drop(1, 200.0), "ABC");
+    }
+
+    #[test]
     fn dropping_a_dragged_tab() {
         use egui::{Rect, pos2, vec2};
         let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 800.0));
@@ -4974,7 +5016,7 @@ mod tests {
         let other = [Some([1600.0, 300.0, 800.0, 600.0])];
         // In the tab bar: reorder.
         assert_eq!(decide_tab_drop(Some(pos2(130.0, 60.0)), window, origin, &tabs, &other), TabDrop::Reorder(1));
-        assert_eq!(decide_tab_drop(Some(pos2(900.0, 60.0)), window, origin, &tabs, &other), TabDrop::Reorder(2));
+        assert_eq!(decide_tab_drop(Some(pos2(900.0, 60.0)), window, origin, &tabs, &other), TabDrop::Reorder(3));
         // Just below the tab bar: nothing happens.
         assert_eq!(decide_tab_drop(Some(pos2(500.0, 120.0)), window, origin, &tabs, &other), TabDrop::Stay);
         // Pulled well down onto the page (e.g. in a maximized window): new window there.

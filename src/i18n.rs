@@ -62,11 +62,29 @@ pub fn tf(s: &'static str, args: &[(&str, &dyn std::fmt::Display)]) -> String {
     fill(t(s), args)
 }
 
+/// Fills in the placeholders in one pass over `s`, so braces in a value (a file name,
+/// an error message) are not taken for placeholders.
 fn fill(s: &str, args: &[(&str, &dyn std::fmt::Display)]) -> String {
-    let mut out = s.to_string();
-    for (name, value) in args {
-        out = out.replace(&format!("{{{name}}}"), &value.to_string());
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let value = after
+            .find('}')
+            .and_then(|close| args.iter().find(|(name, _)| *name == &after[..close]).map(|(_, v)| (close, v)));
+        match value {
+            Some((close, v)) => {
+                out.push_str(&v.to_string());
+                rest = &after[close + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
+        }
     }
+    out.push_str(rest);
     out
 }
 
@@ -325,5 +343,17 @@ mod tests {
         let args: &[(&str, &dyn std::fmt::Display)] = &[("page", &3), ("pages", &10)];
         assert_eq!(fill(translate(Lang::De, page), args), "Seite 3 von 10");
         assert_eq!(fill(translate(Lang::En, page), args), "Page 3 of 10");
+    }
+
+    /// Values are put in as they are: braces in a file name or an error message are
+    /// not taken for placeholders of the text.
+    #[test]
+    fn values_with_braces_are_not_filled_in_again() {
+        let args: &[(&str, &dyn std::fmt::Display)] = &[("na", &"draft {nb}.pdf"), ("nb", &"final.pdf")];
+        assert_eq!(fill("Comparing {na} ↔ {nb}", args), "Comparing draft {nb}.pdf ↔ final.pdf");
+        let args: &[(&str, &dyn std::fmt::Display)] = &[("e", &"bad token {file}"), ("file", &"a.pdf")];
+        assert_eq!(fill("Saving {file} failed: {e}", args), "Saving a.pdf failed: bad token {file}");
+        // Unknown placeholders and lone braces stay as they are.
+        assert_eq!(fill("{x} {n} {", &[("n", &2)]), "{x} 2 {");
     }
 }

@@ -798,7 +798,10 @@ fn handle_input(ui: &Ui, tab: &mut DocTab, response: &egui::Response, view: Rect
     // Drawing tools.
     if let Some((page, p)) = pointer.filter(|p| view.contains(*p)).and_then(|pt| screen_to_pdf(tab, pt, view, None)) {
         tab.hover_pdf = Some((page, (p.x, p.y)));
-    } else if hovered {
+    } else {
+        // Not over a page (also when over the toolbar, the sidebar or outside the
+        // window): pasting goes to the middle of the current page, not to where the
+        // mouse last was on a page.
         tab.hover_pdf = None;
     }
     if tool.draws() && !middle_down {
@@ -2581,6 +2584,8 @@ mod tests {
     thread_local! {
         /// What the stamp tool places in tests.
         static TEST_STAMP: std::cell::RefCell<Option<StampSpec>> = const { std::cell::RefCell::new(None) };
+        /// Room left above the document in tests (as for the toolbar in the app).
+        static TEST_TOP_BAR: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
     }
 
     fn frame_full(
@@ -2599,6 +2604,7 @@ mod tests {
         };
         let mut out = ctx.run_ui(input, |ui| {
             egui::CentralPanel::no_frame().show(ui, |ui| {
+                ui.add_space(TEST_TOP_BAR.with(|h| h.get()));
                 show(
                     ui,
                     tab,
@@ -2656,6 +2662,36 @@ mod tests {
         frame_with(ctx, tab, cache, vec![egui::Event::PointerMoved(at)], tool);
         frame_with(ctx, tab, cache, vec![button(at, true)], tool);
         frame_with(ctx, tab, cache, vec![button(at, false)], tool);
+    }
+
+    /// Ctrl+V places a copied annotation or a pasted picture under the mouse only while
+    /// it is over a page: once it has left the document (for the menu, the toolbar or
+    /// the sidebar) the position it had last is no longer where it is.
+    #[test]
+    fn the_mouse_position_on_the_page_is_forgotten_when_it_leaves_the_document() {
+        let ctx = egui::Context::default();
+        let mut tab = tab_with_selection();
+        tab.selection = None;
+        let mut cache = TextureCache::new(usize::MAX);
+        TEST_TOP_BAR.with(|h| h.set(100.0));
+        for _ in 0..3 {
+            frame_with(&ctx, &mut tab, &mut cache, Vec::new(), Tool::Hand);
+        }
+        assert!(tab.view_rect.top() >= 100.0);
+        let page = tab.layout.page_rect(0).unwrap();
+        let on_page = tab.viewport.rect_to_screen(page, tab.view_rect).center();
+        frame_with(&ctx, &mut tab, &mut cache, vec![egui::Event::PointerMoved(on_page)], Tool::Hand);
+        assert!(matches!(tab.hover_pdf, Some((0, _))), "over the page");
+        // Up to the toolbar (above the document), and out of the window.
+        frame_with(&ctx, &mut tab, &mut cache, vec![egui::Event::PointerMoved(pos2(on_page.x, 50.0))], Tool::Hand);
+        frame_with(&ctx, &mut tab, &mut cache, Vec::new(), Tool::Hand);
+        let toolbar = tab.hover_pdf;
+        frame_with(&ctx, &mut tab, &mut cache, vec![egui::Event::PointerMoved(on_page)], Tool::Hand);
+        frame_with(&ctx, &mut tab, &mut cache, vec![egui::Event::PointerGone], Tool::Hand);
+        frame_with(&ctx, &mut tab, &mut cache, Vec::new(), Tool::Hand);
+        TEST_TOP_BAR.with(|h| h.set(0.0));
+        assert_eq!(toolbar, None, "the mouse is over the toolbar, not the page");
+        assert_eq!(tab.hover_pdf, None, "the mouse has left the window");
     }
 
     #[test]
