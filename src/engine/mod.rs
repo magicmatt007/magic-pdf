@@ -1646,6 +1646,87 @@ mod tests {
     }
 
     #[test]
+    fn page_rewrites_keep_pictures_drawn_by_forms_that_use_the_page_resources() {
+        use lopdf::{Document, Object, Stream, dictionary};
+        // A form XObject without resources of its own draws with the page's (allowed
+        // before PDF 2.0 and still written): here a red picture the page itself never
+        // draws by name.
+        let mut doc = Document::with_version("1.4");
+        let img = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 2, "Height" => 2,
+            "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8 },
+            [255u8, 0, 0].repeat(4),
+        ));
+        let form = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 595.into(), 842.into()] },
+            b"q 144 0 0 144 100 500 cm /Im0 Do Q".to_vec(),
+        ));
+        // And a big photo of its own, which an optimized copy shrinks.
+        let photo = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 600, "Height" => 600,
+            "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8 },
+            (0..600 * 600 * 3).map(|i| (i % 251) as u8).collect::<Vec<u8>>(),
+        ));
+        let content = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q /Fm0 Do Q 0 0 1 rg 400 100 100 100 re f q 100 0 0 100 350 650 cm /Im1 Do Q".to_vec(),
+        ));
+        let pages_id = doc.new_object_id();
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Contents" => content,
+            "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => img, "Fm0" => form, "Im1" => photo } },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+
+        let (_serial, engine) = start();
+        let dir = std::env::temp_dir().join(format!("magic-pdf-redact-form-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("form.pdf");
+        std::fs::write(&src, bytes).unwrap();
+        open(&engine, 1, src);
+        let red = |engine: &Engine, doc: DocId| {
+            let (size, rgba) = render(engine, doc, 0, Rotation::R0, 0);
+            coloured(size, &rgba, (0.19, 0.26, 0.38, 0.39), 0)
+        };
+        let before = red(&engine, 1);
+        assert!(before > 0, "the picture is drawn");
+        // Redact the blue square, far away from the picture.
+        let area = PdfBox { left: 390.0, bottom: 90.0, right: 510.0, top: 210.0 };
+        engine.send(Request::EditPages { doc: 1, op: PageOp::Redact { areas: vec![(0, vec![area])] } });
+        pages_changed(&engine);
+        assert_eq!(red(&engine, 1), before, "the picture outside the redaction is still drawn");
+        // The same for every change that rewrites the page content.
+        open(&engine, 2, dir.join("form.pdf"));
+        let spec =
+            Watermark { text: "X".into(), size: 10.0, color: [0, 0, 0], opacity: 0.0, angle: Some(0.0), behind: true };
+        engine.send(Request::EditPages { doc: 2, op: PageOp::Watermark { pages: vec![0], spec } });
+        pages_changed(&engine);
+        assert_eq!(red(&engine, 2), before, "the picture is still drawn after a watermark");
+        // And in an optimized copy with smaller pictures.
+        open(&engine, 3, dir.join("form.pdf"));
+        let out = dir.join("optimized.pdf");
+        engine.send(Request::SaveOptimized { doc: 3, path: out.clone(), image_dpi: Some(72) });
+        let images = recv_until(&engine, |r| match r {
+            Response::Exported { message: Exported::Optimized { images, .. } } => Some(images),
+            Response::Error { message, .. } => panic!("{message}"),
+            _ => None,
+        });
+        assert_eq!(images, 1, "the photo was made smaller");
+        open(&engine, 4, out);
+        assert_eq!(red(&engine, 4), before, "the picture is still drawn in the optimized copy");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn pages_export_as_pictures_at_the_chosen_resolution() {
         let (_serial, engine) = start();
         open(&engine, 1, sample());
@@ -2740,6 +2821,46 @@ mod tests {
         };
         assert_eq!(decoded, text);
         std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn saving_again_does_not_pile_up_old_reply_copies() {
+        let (_serial, engine) = start();
+        open(&engine, 1, sample());
+        let rect = PdfBox { left: 300.0, bottom: 300.0, right: 400.0, top: 400.0 };
+        engine.send(Request::AddAnnot { doc: 1, page: 0, annot: square(rect, [0, 0, 255]) });
+        let sq = annots(&engine, 1).into_iter().find(|a| a.kind == AnnotKind::Square).unwrap();
+        engine.send(Request::UpdateAnnot {
+            doc: 1,
+            page: 0,
+            index: sq.index,
+            change: AnnotChange {
+                replies: Some(vec![Reply { author: "Bob".into(), date: String::new(), text: "ok".into() }]),
+                ..Default::default()
+            },
+        });
+        let _ = annots(&engine, 1);
+        let dir = std::env::temp_dir().join(format!("magic-pdf-reply-resave-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Open, save, reopen the saved file, save again: each time the reply copies
+        // are written anew; the ones they replace must not stay behind in the file.
+        let mut sizes = Vec::new();
+        let mut path = dir.join("0.pdf");
+        engine.send(Request::Save { doc: 1, path: path.clone() });
+        recv_until(&engine, |r| matches!(r, Response::Saved { .. }).then_some(()));
+        for n in 1..4 {
+            open(&engine, 10 + n, path.clone());
+            path = dir.join(format!("{n}.pdf"));
+            engine.send(Request::Save { doc: 10 + n, path: path.clone() });
+            recv_until(&engine, |r| matches!(r, Response::Saved { .. }).then_some(()));
+            let mut doc = lopdf::Document::load(&path).unwrap();
+            let count = doc.objects.len();
+            let unreferenced = doc.prune_objects();
+            assert!(unreferenced.is_empty(), "save {n}: objects nothing refers to: {unreferenced:?}");
+            sizes.push(count);
+        }
+        assert!(sizes.windows(2).all(|w| w[0] == w[1]), "the file grows with every save: {sizes:?}");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

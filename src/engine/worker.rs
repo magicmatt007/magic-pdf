@@ -86,6 +86,10 @@ struct OpenDoc {
     /// Text was edited or previewed: fonts loaded for it that ended up unused are
     /// left out when saving.
     text_edited: bool,
+    /// Forms drawing with the page's resources were given their own (see
+    /// `lopdf_ops::give_forms_resources`); false again after the document is restored
+    /// from a snapshot or pages are inserted.
+    forms_resourced: bool,
 }
 
 impl OpenDoc {
@@ -700,6 +704,7 @@ impl Worker {
                         signatures: info.signatures.clone(),
                         last_replace: (0, 0),
                         text_edited: false,
+                        forms_resourced: false,
                     },
                 );
                 self.send(Response::Opened { doc: id, info });
@@ -910,6 +915,7 @@ impl Worker {
                 // A failed operation may have half-applied; restore the snapshot.
                 if let Ok(d) = Doc::open_bytes(self.lib, snapshot.as_ref().clone(), None) {
                     od.doc = d;
+                    od.forms_resourced = false;
                 }
                 self.error(doc, tf("{op} failed: {e}", &[("op", &t(op.label())), ("e", &e)]));
                 self.pages_changed(
@@ -939,6 +945,7 @@ impl Worker {
             };
             let before = doc_now.page_count();
             od.doc = doc_now;
+            od.forms_resourced = false;
             od.deleted = edit.deleted.clone();
             od.colors = edit.colors.clone();
             let m = edit.op.mapping(before);
@@ -1023,6 +1030,11 @@ impl Worker {
         let mut bytes = original.clone();
         let mut images = 0;
         if let Some(dpi) = image_dpi {
+            // Rewriting pages with smaller pictures must not lose what forms without
+            // resources of their own draw.
+            if let Ok(Some(b)) = super::lopdf_ops::give_forms_resources(&bytes) {
+                bytes = b;
+            }
             let copy = Doc::open_bytes(self.lib, bytes.clone(), None).map_err(|_| t("could not prepare the copy"))?;
             for i in 0..copy.page_count() {
                 if let Some(page) = copy.page(i) {
@@ -1405,6 +1417,36 @@ const MAX_EXPORT_SIDE: f32 = 14000.0;
 fn apply_op(lib: Lib, od: &mut OpenDoc, op: &PageOp) -> Result<usize, String> {
     if matches!(op, PageOp::EditText { .. } | PageOp::ReplaceText { .. }) {
         od.text_edited = true;
+    }
+    let rewrites_content = matches!(
+        op,
+        PageOp::Watermark { .. }
+            | PageOp::RemoveWatermark { .. }
+            | PageOp::HeaderFooter { .. }
+            | PageOp::RemoveHeaderFooter { .. }
+            | PageOp::EditText { .. }
+            | PageOp::ReplaceText { .. }
+            | PageOp::TextLayer { .. }
+            | PageOp::Redact { .. }
+            | PageOp::Flatten { .. }
+    );
+    if rewrites_content && !od.forms_resourced {
+        // PDFium would drop what forms without resources of their own draw.
+        od.doc.kill_form_focus();
+        let base = od.base_bytes()?;
+        match super::lopdf_ops::give_forms_resources(&base) {
+            Ok(Some(bytes)) => {
+                let bytes = od.keep_signatures(&base, bytes)?;
+                od.doc = Doc::open_bytes(lib, bytes, None).map_err(|_| t("could not reopen the document"))?;
+            }
+            Ok(None) => {}
+            Err(e) => log::warn!("forms not given resources of their own: {e}"),
+        }
+        od.forms_resourced = true;
+    }
+    if matches!(op, PageOp::InsertFile { .. }) {
+        // The inserted pages are not checked yet.
+        od.forms_resourced = false;
     }
     match op {
         PageOp::SetProperties { properties } => {
