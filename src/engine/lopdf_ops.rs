@@ -205,13 +205,40 @@ fn xmp_date(pdf: &str) -> String {
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    // Quotes too: the value may go into an attribute.
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+/// Replaces the value of the attribute `name="…"` (or `name='…'`), the form XMP
+/// writers such as Ghostscript and Adobe's toolkit use for simple properties.
+/// Returns false if not found.
+fn set_xml_attribute(xml: &mut String, name: &str, value: &str) -> bool {
+    let mut from = 0;
+    while let Some(at) = xml[from..].find(name).map(|i| from + i) {
+        from = at + name.len();
+        let before = xml[..at].chars().next_back();
+        let rest = xml[from..].trim_start();
+        let Some(rest) = rest.strip_prefix('=') else { continue };
+        let rest = rest.trim_start();
+        let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') else { continue };
+        if !before.is_some_and(char::is_whitespace) {
+            continue;
+        }
+        let open = xml.len() - rest.len() + 1;
+        let Some(close) = xml[open..].find(quote).map(|c| open + c) else { return false };
+        xml.replace_range(open..close, &xml_escape(value));
+        return true;
+    }
+    false
 }
 
 /// Replaces the text of the first `<inner …>` element inside `<outer …>…</outer>`
-/// (or of `<outer>` itself when `inner` is None). Returns false if not found.
+/// (or of `<outer>` itself when `inner` is None; or the attribute `outer="…"`).
+/// Returns false if not found.
 fn set_xml_text(xml: &mut String, outer: &str, inner: Option<&str>, value: &str) -> bool {
-    let Some(start) = xml.find(&format!("<{outer}")) else { return false };
+    let Some(start) = xml.find(&format!("<{outer}")) else {
+        return inner.is_none() && set_xml_attribute(xml, outer, value);
+    };
     let Some(end) = xml[start..].find(&format!("</{outer}>")).map(|e| start + e) else { return false };
     let (open, close) = match inner {
         Some(tag) => (format!("<{tag}"), format!("</{tag}>")),
@@ -276,6 +303,47 @@ pub fn write_properties(bytes: &[u8], p: &EditableProperties, now: &str) -> Resu
     }
     doc.prune_objects();
     save(&mut doc, false)
+}
+
+/// Gives form XObjects a page draws that have no resources of their own (they draw
+/// with the page's, allowed before PDF 2.0) the page's resources. PDFium drops
+/// resources the page content does not name itself when it rewrites a page (text
+/// edits, watermarks, headers, redaction, …), which would lose what such a form draws.
+/// None when no form needs it.
+pub fn give_forms_resources(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let mut doc = load(bytes)?;
+    let mut forms: Vec<(ObjectId, Object)> = Vec::new();
+    for page_id in doc.get_pages().into_values() {
+        let (resources, dict) = match doc.get_page_resources(page_id) {
+            Ok((Some(d), _)) => (Object::Dictionary(d.clone()), d.clone()),
+            Ok((None, refs)) => match refs.first().and_then(|r| Some((*r, doc.get_dictionary(*r).ok()?))) {
+                Some((r, d)) => (Object::Reference(r), d.clone()),
+                None => continue,
+            },
+            Err(_) => continue,
+        };
+        let xobjects = match dict.get(b"XObject") {
+            Ok(Object::Dictionary(d)) => d.clone(),
+            Ok(Object::Reference(r)) => doc.get_dictionary(*r).cloned().unwrap_or_default(),
+            _ => continue,
+        };
+        for id in xobjects.iter().filter_map(|(_, v)| v.as_reference().ok()) {
+            let Ok(Object::Stream(s)) = doc.get_object(id) else { continue };
+            let is_form = s.dict.get(b"Subtype").and_then(Object::as_name).is_ok_and(|n| n == b"Form");
+            if is_form && !s.dict.has(b"Resources") && !forms.iter().any(|(f, _)| *f == id) {
+                forms.push((id, resources.clone()));
+            }
+        }
+    }
+    if forms.is_empty() {
+        return Ok(None);
+    }
+    for (id, resources) in forms {
+        if let Ok(Object::Stream(s)) = doc.get_object_mut(id) {
+            s.dict.set("Resources", resources);
+        }
+    }
+    save(&mut doc, false).map(Some)
 }
 
 /// After redaction: drops XObjects the redacted pages no longer draw from their
@@ -438,7 +506,16 @@ fn standard_replies(doc: &mut Document) {
                 continue;
             };
             if dict.has(REPLY_COPY_KEY.as_bytes()) {
-                doc.objects.remove(&id); // an earlier copy: written anew below
+                // An earlier copy: written anew below. Its appearance streams (written
+                // with it, used by nothing else) go too, or every save leaves them behind.
+                let appearances: Vec<ObjectId> = match dict.get(b"AP") {
+                    Ok(Object::Dictionary(ap)) => ap.iter().filter_map(|(_, v)| v.as_reference().ok()).collect(),
+                    _ => Vec::new(),
+                };
+                doc.objects.remove(&id);
+                for a in appearances {
+                    doc.objects.remove(&a);
+                }
                 continue;
             }
             // A text string: UTF-16 or PDFDocEncoding (where € or – are not Latin-1).
@@ -554,5 +631,26 @@ mod tests {
         assert!(xml.contains("<pdf:Keywords>x</pdf:Keywords>"));
         assert!(xml.contains("<xmp:ModifyDate>2026-11-23T10:15:00Z</xmp:ModifyDate>"));
         assert!(!xml.contains("Not in the XMP"), "missing fields are not added");
+    }
+
+    #[test]
+    fn xmp_fields_written_as_attributes_are_updated_too() {
+        // Ghostscript and the Adobe XMP toolkit write simple properties as attributes.
+        let mut xml = r#"<x:xmpmeta><rdf:RDF>
+<rdf:Description rdf:about="" xmlns:pdf='http://ns.adobe.com/pdf/1.3/' pdf:Producer='GPL Ghostscript' pdf:Keywords='old, words'/>
+<rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:ModifyDate="2020-01-01T00:00:00Z" xmp:MetadataDate="2020-01-01T00:00:00Z"/>
+</rdf:RDF></x:xmpmeta>"#
+            .to_string();
+        let p = EditableProperties {
+            title: String::new(),
+            author: String::new(),
+            subject: String::new(),
+            keywords: "Tom's & \"new\"".into(),
+        };
+        update_xmp(&mut xml, &p, "D:20261123101500Z");
+        assert!(xml.contains("pdf:Keywords='Tom&apos;s &amp; &quot;new&quot;'"), "{xml}");
+        assert!(xml.contains(r#"xmp:ModifyDate="2026-11-23T10:15:00Z""#), "{xml}");
+        assert!(xml.contains(r#"xmp:MetadataDate="2026-11-23T10:15:00Z""#), "{xml}");
+        assert!(xml.contains("pdf:Producer='GPL Ghostscript'"), "{xml}");
     }
 }
