@@ -1021,7 +1021,7 @@ impl<'d> Page<'d> {
                 let top = self.device_to_page(width, height, w.bbox[0], w.baseline - w.size);
                 let (ux, uy) = (top.0 - origin.0, top.1 - origin.1);
                 let size = ux.hypot(uy);
-                (size > 0.0).then(|| super::ocr::OcrWord {
+                (size > 0.0).then_some(super::ocr::OcrWord {
                     text: w.text,
                     origin,
                     end,
