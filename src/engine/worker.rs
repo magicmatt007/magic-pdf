@@ -1159,6 +1159,17 @@ impl Worker {
             None => (0.0, 0.0),
         };
         n.translate(dx, dy);
+        // Without a place chosen: inside the page, which can be smaller than the one the
+        // annotation comes from (the upper left corner counts if it does not fit).
+        if at.is_none()
+            && let Some(g) = self.docs.get(&doc).and_then(|od| od.doc.page(page)).map(|p| p.geom())
+        {
+            let (right, top) = (g.origin.0 + g.size.0, g.origin.1 + g.size.1);
+            let dx = (right - n.rect.right).min(0.0);
+            let dy = (g.origin.1 - n.rect.bottom).max(0.0);
+            n.translate(dx, dy);
+            n.translate((g.origin.0 - n.rect.left).max(0.0), (top - n.rect.top).min(0.0));
+        }
         self.add_annot(doc, page, &n);
     }
 
@@ -1276,19 +1287,20 @@ impl Worker {
 
     fn update_annot(&mut self, doc: DocId, page_index: usize, index: usize, change: AnnotChange) {
         let Some(od) = self.docs.get_mut(&doc) else { return };
-        let result = od
-            .doc
-            .page(page_index)
-            .ok_or_else(|| t("page not found").to_string())
-            .and_then(|p| p.update_annot(index, &change));
+        let result = od.doc.page(page_index).ok_or_else(|| t("page not found").to_string()).and_then(|p| {
+            let redraw = p.changes_look(index, &change);
+            p.update_annot(index, &change).map(|undo| (undo, redraw))
+        });
         match result {
-            Ok(undo) => {
+            Ok((undo, redraw)) => {
                 remember_colors(od, page_index, index, &change);
                 Self::push_edit(
                     od,
                     Edit::Update { page: page_index, index, undo: Box::new(undo), redo: Box::new(change) },
                 );
-                self.refresh_text_box(doc, page_index, index);
+                if redraw {
+                    self.refresh_text_box(doc, page_index, index);
+                }
                 self.after_edit(doc, page_index);
             }
             Err(e) => self.error(doc, e),
@@ -1361,8 +1373,9 @@ impl Worker {
             }
         };
         let updated = if let Edit::Update { index, undo: u, redo: r, .. } = &edit {
-            remember_colors(od, page_index, *index, if undo { u } else { r });
-            Some(*index)
+            let change = if undo { u } else { r };
+            remember_colors(od, page_index, *index, change);
+            od.doc.page(page_index).is_some_and(|p| p.changes_look(*index, change)).then_some(*index)
         } else {
             None
         };

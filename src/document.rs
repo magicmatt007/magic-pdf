@@ -581,11 +581,40 @@ impl DocTab {
         true
     }
 
+    /// The annotations of a page as they are now. The selected one's comment, or text
+    /// and styles, follow (undo, a new size set in the popup) unless being edited:
+    /// otherwise editing would start from the old state and bring it back.
+    pub fn set_annots(&mut self, page: usize, annots: Vec<AnnotInfo>) {
+        if annots.is_empty() {
+            self.annots.remove(&page);
+        } else {
+            self.annots.insert(page, annots);
+        }
+        let Some(sel) = self.selected_annot.as_ref().filter(|s| s.page == page && !s.editing) else { return };
+        let unsent = match &sel.rich {
+            Some(edit) => edit.to_rich(&sel.contents) != edit.committed,
+            None => sel.contents != sel.committed,
+        };
+        let index = sel.index;
+        if unsent || self.annot(page, index).is_none() {
+            return;
+        }
+        let fresh = self.annot_selection(page, index);
+        if let Some(sel) = &mut self.selected_annot {
+            (sel.committed, sel.contents, sel.rich) = (fresh.committed, fresh.contents, fresh.rich);
+        }
+    }
+
     pub fn select_annot(&mut self, page: usize, index: usize) {
         if self.selected_annot.as_ref().is_some_and(|s| s.page == page && s.index == index) {
             return;
         }
         self.deselect_annot();
+        self.selected_annot = Some(self.annot_selection(page, index));
+        self.selection = None;
+    }
+
+    fn annot_selection(&self, page: usize, index: usize) -> AnnotSelection {
         let annot = self.annot(page, index);
         let contents = annot.map(|a| a.contents.clone()).unwrap_or_default();
         let rich = annot.filter(|a| a.kind == AnnotKind::FreeText).map(|a| {
@@ -601,7 +630,7 @@ impl DocTab {
             }))
         });
         let contents = rich.as_ref().map(|r| r.committed.text()).unwrap_or(contents);
-        self.selected_annot = Some(AnnotSelection {
+        AnnotSelection {
             page,
             index,
             committed: contents.clone(),
@@ -609,8 +638,7 @@ impl DocTab {
             focus_contents: false,
             editing: false,
             rich,
-        });
-        self.selection = None;
+        }
     }
 
     /// Esc: drops the text selection, an annotation being drawn, the annotation
@@ -1108,6 +1136,56 @@ mod tests {
         assert!(!tab.commit_annot_edit(), "sent once");
         tab.deselect_annot();
         assert_eq!(tab.outbox.len(), 1, "not sent again when the comment closes");
+    }
+
+    #[test]
+    fn the_selected_annotation_follows_undo_and_style_changes() {
+        let style = |size: f32| CharStyle { size, ..Default::default() };
+        let info = |kind: AnnotKind, text: &str, size: f32| AnnotInfo {
+            index: 3,
+            kind,
+            rect: PdfBox { left: 0.0, bottom: 0.0, right: 10.0, top: 10.0 },
+            color: None,
+            interior: None,
+            width: 1.0,
+            contents: text.into(),
+            author: String::new(),
+            modified: String::new(),
+            font_size: Some(size),
+            text_color: None,
+            rich: (kind == AnnotKind::FreeText).then(|| RichText::plain(text, style(size))),
+            vertices: Vec::new(),
+            replies: Vec::new(),
+            other_replies: Vec::new(),
+            status: String::new(),
+            in_reply_to: None,
+        };
+        let new_tab = || DocTab::new(1, PathBuf::from("c.pdf"), LayoutMode::SinglePage, None);
+
+        // A comment is changed, then undone with its popup still open.
+        let mut tab = new_tab();
+        tab.set_annots(0, vec![info(AnnotKind::Square, "old", 12.0)]);
+        tab.select_annot(0, 3);
+        tab.selected_annot.as_mut().unwrap().contents = "new".into();
+        tab.commit_annot_edit();
+        tab.set_annots(0, vec![info(AnnotKind::Square, "new", 12.0)]);
+        tab.set_annots(0, vec![info(AnnotKind::Square, "old", 12.0)]);
+        assert_eq!(tab.selected_annot.as_ref().unwrap().contents, "old", "the popup shows the comment as it is");
+        // One still being typed stays.
+        tab.selected_annot.as_mut().unwrap().contents = "typing".into();
+        tab.set_annots(0, vec![info(AnnotKind::Square, "old", 12.0)]);
+        assert_eq!(tab.selected_annot.as_ref().unwrap().contents, "typing");
+
+        // The popup sets a new size for a text box, then its text is edited.
+        let mut tab = new_tab();
+        tab.set_annots(0, vec![info(AnnotKind::FreeText, "Hi", 12.0)]);
+        tab.select_annot(0, 3);
+        tab.set_annots(0, vec![info(AnnotKind::FreeText, "Hi", 24.0)]);
+        let sel = tab.selected_annot.as_mut().unwrap();
+        (sel.editing, sel.contents) = (true, "H".into());
+        assert!(tab.commit_annot_edit());
+        let Some(Request::UpdateAnnot { change, .. }) = tab.outbox.last() else { panic!("not sent") };
+        assert_eq!(change.rich.as_ref().unwrap().spans[0].style.size, 24.0, "keeps the new size");
     }
 
     #[test]

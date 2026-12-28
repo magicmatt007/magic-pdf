@@ -11,7 +11,7 @@ use std::ptr;
 use pdfium_render::prelude::*;
 
 use super::commands::*;
-use super::rich::{CharStyle, RichText};
+use super::rich::{Align, CharStyle, RichText};
 use super::shapes::{self, MEASURE_KEY, POINTS_KEY, SHAPE_KEY, STAMP_KEY, Shape};
 use super::textbox::{self, BoxStyle, FontSet, GlyphSource};
 
@@ -1911,8 +1911,6 @@ impl<'d> Page<'d> {
                     lib.FPDFAnnot_GetStringValue(a.handle, key, buf as *mut FPDF_WCHAR, len)
                 })
             };
-            let (mut hr, mut vr, mut w) = (0.0, 0.0, 1.0);
-            unsafe { lib.FPDFAnnot_GetBorder(a.handle, &mut hr, &mut vr, &mut w) };
             let (mut color, mut interior) =
                 (self.annot_color(&a, COLORTYPE_COLOR), self.annot_color(&a, COLORTYPE_INTERIOR));
             let box_colors = (kind == AnnotKind::FreeText).then(|| self.box_colors(&a));
@@ -1947,8 +1945,8 @@ impl<'d> Page<'d> {
                 rect: to_box(&r),
                 color,
                 interior,
-                width: w,
-                contents: string("Contents"),
+                width: if kind.has_border_width() { self.border_width(&a) } else { 1.0 },
+                contents: line_breaks(&string("Contents")),
                 author: string("T"),
                 modified: string("M"),
                 font_size: None,
@@ -2031,6 +2029,53 @@ impl<'d> Page<'d> {
         (!state.is_empty() && !own && self.annot_string(a, "StateModel") != "Marked").then_some(state)
     }
 
+    /// An annotation's line width. Other applications store it in /BS, which PDFium has
+    /// no function to read (and which wins over /Border): the width is then the one the
+    /// annotation is drawn with.
+    fn border_width(&self, a: &Annot) -> f32 {
+        let lib = self.lib();
+        let (mut hr, mut vr, mut width) = (0.0, 0.0, 1.0);
+        unsafe { lib.FPDFAnnot_GetBorder(a.handle, &mut hr, &mut vr, &mut width) };
+        if !self.has_border_style(a) {
+            return width;
+        }
+        let drawing = || {
+            read_utf16(|buf, len| unsafe {
+                lib.FPDFAnnot_GetAP(a.handle, FPDF_ANNOT_APPEARANCEMODE_NORMAL, buf as *mut FPDF_WCHAR, len)
+            })
+        };
+        let mut ap = drawing();
+        let is_box = unsafe { lib.FPDFAnnot_GetSubtype(a.handle) } == SUBTYPE_FREETEXT;
+        if ap.is_empty() && !is_box {
+            // Rendering makes PDFium draw annotations that come without a drawing.
+            self.render_bitmap((1, 1), (0, 0, 1, 1), Rotation::R0, true, false);
+            ap = drawing();
+        }
+        if is_box {
+            // Only the frame counts, not an underline; none drawn: no border.
+            return if ap.is_empty() { width } else { stroke_width(&ap, true).unwrap_or(0.0) };
+        }
+        stroke_width(&ap, false).unwrap_or(width)
+    }
+
+    /// Whether the annotation has a border style dictionary (/BS).
+    fn has_border_style(&self, a: &Annot) -> bool {
+        const FPDF_OBJECT_DICTIONARY: FPDF_OBJECT_TYPE = 6;
+        (unsafe { self.lib().FPDFAnnot_GetValueType(a.handle, "BS") }) == FPDF_OBJECT_DICTIONARY
+    }
+
+    /// Whether `change` alters what an annotation magic-pdf draws looks like. Comments,
+    /// replies and review states do not: the drawing other applications made stays.
+    pub fn changes_look(&self, index: usize, change: &AnnotChange) -> bool {
+        change.restyles()
+            || change.contents.is_some()
+                && self.annot(index).is_some_and(|a| {
+                    // The text of a text box, the label of a measurement.
+                    let subtype = unsafe { self.lib().FPDFAnnot_GetSubtype(a.handle) };
+                    subtype == SUBTYPE_FREETEXT || !self.annot_string(&a, SHAPE_KEY).is_empty()
+                })
+    }
+
     fn has_key(&self, a: &Annot, key: &str) -> bool {
         self.lib().is_true(unsafe { self.lib().FPDFAnnot_HasKey(a.handle, key) })
     }
@@ -2107,15 +2152,20 @@ impl<'d> Page<'d> {
         Ok(())
     }
 
-    /// The first image of a stamp as RGBA pixels.
+    /// The picture of a stamp that is nothing but one, as RGBA pixels. None for a stamp
+    /// with more in it (text, a frame): a copy would lose that.
     fn stamp_image(&self, a: &Annot) -> Option<(u32, u32, Vec<u8>)> {
         const FPDF_PAGEOBJ_IMAGE: c_int = 3;
         let lib = self.lib();
         unsafe {
             let n = lib.FPDFAnnot_GetObjectCount(a.handle);
-            let obj = (0..n)
-                .map(|i| lib.FPDFAnnot_GetObject(a.handle, i))
-                .find(|o| !o.is_null() && lib.FPDFPageObj_GetType(*o) == FPDF_PAGEOBJ_IMAGE)?;
+            if n != 1 {
+                return None;
+            }
+            let obj = lib.FPDFAnnot_GetObject(a.handle, 0);
+            if obj.is_null() || lib.FPDFPageObj_GetType(obj) != FPDF_PAGEOBJ_IMAGE {
+                return None;
+            }
             // The rendered image includes its transparency mask.
             self.object_image(obj)
         }
@@ -2308,20 +2358,24 @@ impl<'d> Page<'d> {
             read_utf16(|buf, len| unsafe { lib.FPDFAnnot_GetStringValue(a.handle, key, buf as *mut FPDF_WCHAR, len) })
         };
         let mut undo = AnnotChange::default();
-        let restyle = change.color.is_some()
-            || change.rect.is_some()
-            || change.transform.is_some()
-            || change.interior.is_some()
-            || change.width.is_some()
-            || change.font_size.is_some()
-            || change.text_color.is_some()
-            || change.rich.is_some();
+        let restyle = change.restyles();
         let subtype = unsafe { lib.FPDFAnnot_GetSubtype(a.handle) };
         // Stamps other than magic-pdf's text stamps keep their appearance: it is scaled
         // to the new rectangle when moved or resized (images cannot be redrawn).
         let keep_ap = subtype == SUBTYPE_STAMP && self.annot_string(&a, STAMP_KEY).is_empty();
         let shape = Shape::parse(&self.annot_string(&a, SHAPE_KEY)).filter(|_| subtype == SUBTYPE_INK);
+        let old_rect = self.annot_rect(&a);
+        let old_width = self.border_width(&a);
         unsafe {
+            if (matches!(subtype, SUBTYPE_INK | SUBTYPE_FREETEXT) && restyle || change.width.is_some())
+                && self.has_border_style(&a)
+            {
+                // magic-pdf redraws these, or sets the width: it goes where PDFium can
+                // read it. There is no API to remove /BS; a string is no border style.
+                // (Other annotations keep it, as PDFium draws its dashes.)
+                lib.FPDFAnnot_SetBorder(a.handle, 0.0, 0.0, old_width);
+                lib.FPDFAnnot_SetStringValue_str(a.handle, "BS", "");
+            }
             if restyle && !keep_ap {
                 // PDFium refuses colour access while an appearance stream exists. Drop it;
                 // PDFium regenerates it from the new style when the page is rendered.
@@ -2359,7 +2413,7 @@ impl<'d> Page<'d> {
             if let Some(w) = change.width {
                 let (mut hr, mut vr, mut old) = (0.0, 0.0, 1.0);
                 lib.FPDFAnnot_GetBorder(a.handle, &mut hr, &mut vr, &mut old);
-                undo.width = Some(old);
+                undo.width = Some(old_width);
                 lib.FPDFAnnot_SetBorder(a.handle, hr, vr, w);
             }
             let text_change = change.rich.is_some()
@@ -2416,6 +2470,12 @@ impl<'d> Page<'d> {
                 let nr = FS_RECTF { left: new.left, top: new.top, right: new.right, bottom: new.bottom };
                 lib.FPDFAnnot_SetRect(a.handle, &nr);
             }
+            if is_box && (restyle || change.contents.is_some()) {
+                // A box grows with its text: undo restores the rectangle itself, as
+                // reverting the move or resize would keep the added height.
+                undo.transform = None;
+                undo.rect = Some(old_rect);
+            }
             if let Some(replies) = &change.replies {
                 undo.replies = Some(serde_json::from_str(&string(REPLIES_KEY)).unwrap_or_default());
                 let json =
@@ -2434,6 +2494,11 @@ impl<'d> Page<'d> {
             if let Some(text) = change.contents.as_ref().filter(|_| !is_box) {
                 undo.contents = Some(string("Contents"));
                 lib.FPDFAnnot_SetStringValue_str(a.handle, "Contents", text);
+                // Acrobat shows the rich text of a comment instead of the plain one.
+                if self.has_key(&a, "RC") {
+                    let rich = RichText::plain(&line_breaks(text), CharStyle::default());
+                    lib.FPDFAnnot_SetStringValue_str(a.handle, "RC", &rich.to_xhtml());
+                }
             }
             lib.FPDFAnnot_SetStringValue_str(a.handle, "M", &pdf_date_now());
         }
@@ -2588,9 +2653,20 @@ impl<'d> Page<'d> {
         // the box's default style (/DA) then decides, so typing starts in the size and
         // colour chosen for the box.
         let rc = string("RC");
-        RichText::parse_xhtml(&rc, default)
+        // The alignment if the rich text has none: from /DS, else /Q (0 left, 1 centre,
+        // 2 right).
+        let align = Align::from_css(&string("DS")).unwrap_or_else(|| {
+            let mut q = 0.0;
+            unsafe { lib.FPDFAnnot_GetNumberValue(a.handle, "Q", &mut q) };
+            match q as i32 {
+                1 => Align::Center,
+                2 => Align::Right,
+                _ => Align::Left,
+            }
+        });
+        RichText::parse_xhtml(&rc, default, align)
             .filter(|r| !r.spans.is_empty())
-            .unwrap_or_else(|| RichText::plain(&string("Contents"), default))
+            .unwrap_or_else(|| RichText { align, ..RichText::plain(&line_breaks(&string("Contents")), default) })
     }
 
     /// Stores styled text: plain text, rich text and default styles together.
@@ -2961,6 +3037,39 @@ mod transform_tests {
             assert!((x - y).abs() < 1e-3);
         }
     }
+}
+
+/// Text with its line ends as `\n`. PDF strings from other applications (Acrobat) end
+/// lines with a carriage return.
+fn line_breaks(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// The line width the first stroke of a drawing is made with (with `frames`, the first
+/// around a closed shape). None if there is no such stroke.
+fn stroke_width(content: &str, frames: bool) -> Option<f32> {
+    let (mut width, mut saved, mut last, mut rectangle) = (1.0, Vec::new(), None, false);
+    for tok in content.split_ascii_whitespace() {
+        if let Ok(n) = tok.parse::<f32>() {
+            last = Some(n);
+            continue;
+        }
+        match tok {
+            "w" => width = last.unwrap_or(width),
+            "q" => saved.push(width),
+            "Q" => width = saved.pop().unwrap_or(width),
+            "re" | "h" => rectangle = true,
+            "S" | "s" | "B" | "B*" | "b" | "b*" => {
+                if rectangle || !frames || matches!(tok, "s" | "b" | "b*") {
+                    return Some(width);
+                }
+            }
+            "f" | "F" | "f*" | "n" => rectangle = false,
+            _ => {}
+        }
+        last = None;
+    }
+    None
 }
 
 /// Stroke and fill colours used for drawing in a content stream (the first of each

@@ -171,7 +171,8 @@ mod tests {
     #[test]
     fn no_untranslated_ui_texts() {
         // Literals that are not shown to users, or are the same in every language.
-        const NOT_UI: &[&str] = &["Name", "Content", "Description", "Deutsch", "Accept: application/vnd.github+json"];
+        const NOT_UI: &[&str] =
+            &["Name", "Content", "Description", "Deutsch", "Ctrl", "Accept: application/vnd.github+json"];
         const NOT_UI_LINES: &[&str] = &[
             "log::",
             "eprintln!",
@@ -232,8 +233,9 @@ mod tests {
                 if p.extension().is_none_or(|x| x != "rs") || name.ends_with("i18n.rs") {
                     continue;
                 }
-                let src = std::fs::read_to_string(&p).unwrap();
-                let code = src.split("#[cfg(test)]").next().unwrap_or_default();
+                let src = std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n");
+                // Up to the test module (single test-only lines come before it).
+                let code = src.split("\n#[cfg(test)]\nmod ").next().unwrap_or_default();
                 for (n, line) in code.lines().enumerate() {
                     let trimmed = line.trim_start();
                     if trimmed.starts_with("//")
@@ -245,9 +247,14 @@ mod tests {
                     for (at, text) in literals(line) {
                         let before = line[..at].trim_end();
                         let wrapped = before.ends_with("t(") && !before.ends_with("_t(") || before.ends_with("tf(");
+                        // Texts with a German entry may be translated where they are used,
+                        // but not when they are drawn right here.
+                        let drawn = ["ui.label(", "ui.strong(", "ui.weak(", "slider_field("]
+                            .iter()
+                            .any(|c| before.contains(c) && !before.contains("t(if "));
                         if !wrapped
                             && looks_like_ui_text(&text)
-                            && !german.contains(text.as_str())
+                            && (drawn || !german.contains(text.as_str()))
                             && !NOT_UI.contains(&text.as_str())
                         {
                             out.push(format!("{name}:{}: {text:?}", n + 1));

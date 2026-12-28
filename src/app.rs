@@ -1133,11 +1133,7 @@ impl App {
             Response::PageAnnots { doc, page, geom, annots } => {
                 if let Some(tab) = self.tab_mut(doc) {
                     tab.geoms.insert(page, geom);
-                    if annots.is_empty() {
-                        tab.annots.remove(&page);
-                    } else {
-                        tab.annots.insert(page, annots);
-                    }
+                    tab.set_annots(page, annots);
                     // A just-created note or text box: open it for typing now that it
                     // is known (its kind decides between comment box and in-place text).
                     if let Some((p, i)) = tab.pending_edit
