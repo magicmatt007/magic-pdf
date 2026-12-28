@@ -673,6 +673,20 @@ pub struct AnnotChange {
     pub status: Option<String>,
 }
 
+impl AnnotChange {
+    /// Whether it changes more than the comment, the replies and the review status.
+    pub fn restyles(&self) -> bool {
+        self.color.is_some()
+            || self.rect.is_some()
+            || self.transform.is_some()
+            || self.interior.is_some()
+            || self.width.is_some()
+            || self.font_size.is_some()
+            || self.text_color.is_some()
+            || self.rich.is_some()
+    }
+}
+
 /// A form field widget (interactive AcroForm field).
 #[derive(Clone, Debug, PartialEq)]
 pub struct WidgetInfo {

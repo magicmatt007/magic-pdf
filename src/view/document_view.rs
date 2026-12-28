@@ -2131,7 +2131,7 @@ fn annotation_popup(ui: &Ui, tab: &mut DocTab, view: Rect, recent: &mut Vec<Rgb>
                 if annot.kind.style_editable() {
                     let is_box = annot.kind == AnnotKind::FreeText;
                     egui::Grid::new(("annot_style", tab.id)).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                        ui.label(if is_box { "Border" } else { "Colour" });
+                        ui.label(if is_box { t("Border") } else { t("Colour") });
                         if let Some(Some(c)) = color_picker::color_button(ui, "annot_color", annot.color, false, recent)
                         {
                             change.color = Some(c);
@@ -2156,7 +2156,7 @@ fn annotation_popup(ui: &Ui, tab: &mut DocTab, view: Rect, recent: &mut Vec<Rgb>
                         }
                     });
                     if annot.kind.has_border_width()
-                        && let Some(w) = slider_field(ui, "Width", annot.width, 0.0..=12.0, 0.5)
+                        && let Some(w) = slider_field(ui, t("Width"), annot.width, 0.0..=12.0, 0.5)
                     {
                         change.width = Some(w);
                     }
@@ -2164,7 +2164,7 @@ fn annotation_popup(ui: &Ui, tab: &mut DocTab, view: Rect, recent: &mut Vec<Rgb>
                 if annot.kind == AnnotKind::FreeText {
                     // A text box's "comment" is its visible text, edited on the page.
                     // Scales all text proportionally (individual sizes keep their ratio).
-                    if let Some(size) = slider_field(ui, "Size", annot.font_size.unwrap_or(12.0), 4.0..=96.0, 1.0) {
+                    if let Some(size) = slider_field(ui, t("Size"), annot.font_size.unwrap_or(12.0), 4.0..=96.0, 1.0) {
                         change.font_size = Some(size);
                     }
                     if ui.button(t("Edit text (double-click the box)")).clicked() {

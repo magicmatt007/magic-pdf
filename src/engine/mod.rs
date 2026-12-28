@@ -3462,4 +3462,350 @@ mod tests {
         std::fs::remove_file(path).ok();
         std::fs::remove_file(out).ok();
     }
+
+    /// A PDF with a 595 × 842 page holding the annotations `build` makes, and a second,
+    /// smaller one (300 × 400) without any.
+    fn annotated_pdf(name: &str, build: impl FnOnce(&mut lopdf::Document) -> Vec<lopdf::Object>) -> PathBuf {
+        use lopdf::{Document, Object, dictionary};
+        let mut doc = Document::with_version("1.7");
+        let annots = build(&mut doc);
+        let pages_id = doc.new_object_id();
+        let first = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Annots" => annots,
+        });
+        let second = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "MediaBox" => vec![0.into(), 0.into(), 300.into(), 400.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(
+                dictionary! { "Type" => "Pages", "Kids" => vec![first.into(), second.into()], "Count" => 2 },
+            ),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog);
+        let path = std::env::temp_dir().join(format!("magic-pdf-{name}-{}.pdf", std::process::id()));
+        doc.save(&path).unwrap();
+        path
+    }
+
+    /// An annotation of another application at `rect`, drawn with the operators `ops`.
+    fn foreign_annot(
+        doc: &mut lopdf::Document,
+        subtype: &str,
+        rect: [i64; 4],
+        ops: &str,
+        more: lopdf::Dictionary,
+    ) -> lopdf::Object {
+        use lopdf::{Object, Stream, dictionary};
+        let rect = || rect.iter().map(|&v| Object::Integer(v)).collect::<Vec<_>>();
+        let mut d = dictionary! { "Type" => "Annot", "Subtype" => subtype, "Rect" => rect(), "F" => 4 };
+        if !ops.is_empty() {
+            let form = dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => rect() };
+            let ap = doc.add_object(Stream::new(form, ops.as_bytes().to_vec()));
+            d.set("AP", dictionary! { "N" => ap });
+        }
+        for (k, v) in more {
+            d.set(k, v);
+        }
+        doc.add_object(d).into()
+    }
+
+    /// The annotations of a page, once everything sent before has been handled.
+    fn annots_now(engine: &Engine, doc: DocId, page: usize) -> Vec<AnnotInfo> {
+        engine.send(Request::ScanAnnots { doc });
+        let mut found = Vec::new();
+        recv_until(engine, |r| match r {
+            Response::PageAnnots { doc: d, page: p, annots, .. } if d == doc && p == page => {
+                found = annots;
+                None
+            }
+            Response::AnnotScanDone { doc: d } if d == doc => Some(()),
+            _ => None,
+        });
+        found
+    }
+
+    fn change(engine: &Engine, index: usize, change: AnnotChange) {
+        engine.send(Request::UpdateAnnot { doc: 1, page: 0, index, change });
+    }
+
+    /// Pixels of the first page (300 wide) in a box of page space for which `f` holds.
+    fn pixels(engine: &Engine, version: u32, area: PdfBox, f: impl Fn(&[u8]) -> bool) -> usize {
+        let (size, rgba) = render(engine, 1, 0, Rotation::R0, version);
+        let s = size[0] as f32 / 595.0;
+        let (x0, x1) = ((area.left * s) as usize, (area.right * s) as usize);
+        let (y0, y1) = (((842.0 - area.top) * s) as usize, ((842.0 - area.bottom) * s) as usize);
+        (y0..y1).flat_map(|y| (x0..x1).map(move |x| (y * size[0] + x) * 4)).filter(|&i| f(&rgba[i..i + 4])).count()
+    }
+
+    const BLUE: fn(&[u8]) -> bool = |p| p[2] > 200 && p[0] < 100 && p[1] < 100;
+
+    #[test]
+    fn comments_and_replies_do_not_redraw_annotations_of_other_applications() {
+        use lopdf::{Object, dictionary};
+        let path = annotated_pdf("foreign-looks", |doc| {
+            // A text box with a callout and a brush drawing: looks only its own
+            // application can draw.
+            let callout = foreign_annot(
+                doc,
+                "FreeText",
+                [100, 600, 200, 700],
+                "0 0 1 rg 100 600 100 100 re f",
+                dictionary! { "DA" => Object::string_literal("/Helv 12 Tf 1 0 0 rg"),
+                "Contents" => Object::string_literal("See here") },
+            );
+            let brush = foreign_annot(
+                doc,
+                "Ink",
+                [300, 600, 400, 700],
+                "0 0 1 rg 300 600 100 100 re f",
+                dictionary! { "C" => vec![0.into(), 0.into(), 1.into()],
+                "InkList" => vec![Object::Array(vec![310.into(), 610.into(), 390.into(), 690.into()])] },
+            );
+            vec![callout, brush]
+        });
+        let (_serial, engine) = start();
+        open(&engine, 1, path.clone());
+        let before = annots_now(&engine, 1, 0);
+        let area = |a: &AnnotInfo| a.rect;
+        let full: Vec<usize> = before.iter().map(|a| pixels(&engine, 0, area(a), BLUE)).collect();
+        let reply = Reply { author: "Ann".into(), date: String::new(), text: "Yes".into() };
+        for a in &before {
+            change(&engine, a.index, AnnotChange { replies: Some(vec![reply.clone()]), ..Default::default() });
+            change(&engine, a.index, AnnotChange { status: Some("Accepted".into()), ..Default::default() });
+        }
+        change(&engine, before[1].index, AnnotChange { contents: Some("Look".into()), ..Default::default() });
+        let after = annots_now(&engine, 1, 0);
+        assert!(after.iter().all(|a| a.replies.len() == 1 && a.status == "Accepted"));
+        for (a, n) in before.iter().zip(full) {
+            assert!(n > 1000);
+            assert_eq!(pixels(&engine, 1, area(a), BLUE), n, "{:?} still looks the same", a.kind);
+        }
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn line_widths_other_applications_set_are_read_and_kept() {
+        use lopdf::{Object, dictionary};
+        let path = annotated_pdf("border-style", |doc| {
+            let blue = || vec![0.into(), 0.into(), 1.into()];
+            let ink = foreign_annot(
+                doc,
+                "Ink",
+                [90, 690, 210, 710],
+                "0 0 1 RG 12 w 100 700 m 200 700 l S",
+                dictionary! { "C" => blue(), "BS" => dictionary! { "W" => 12 },
+                "InkList" => vec![Object::Array(vec![100.into(), 700.into(), 200.into(), 700.into()])] },
+            );
+            let square = foreign_annot(
+                doc,
+                "Square",
+                [300, 600, 400, 700],
+                "0 0 1 RG 10 w 305 605 90 90 re S",
+                dictionary! { "C" => blue(), "BS" => dictionary! { "W" => 10 } },
+            );
+            // Acrobat's way of a text box without a border.
+            let plain = foreign_annot(
+                doc,
+                "FreeText",
+                [100, 400, 200, 440],
+                "1 1 1 rg 100 400 100 40 re f",
+                dictionary! { "BS" => dictionary! { "W" => 0 }, "DA" => Object::string_literal("0 0 1 rg /Helv 12 Tf"),
+                "DS" => Object::string_literal("font: Helvetica 12pt; color:#FF0000"),
+                "Contents" => Object::string_literal("Hi") },
+            );
+            // Not drawn by its application.
+            let bare = foreign_annot(
+                doc,
+                "Square",
+                [300, 400, 400, 500],
+                "",
+                dictionary! { "C" => blue(), "BS" => dictionary! { "W" => 7 } },
+            );
+            vec![ink, square, plain, bare]
+        });
+        let (_serial, engine) = start();
+        open(&engine, 1, path.clone());
+        let list = annots_now(&engine, 1, 0);
+        assert_eq!(list.iter().map(|a| a.width).collect::<Vec<_>>(), [12.0, 10.0, 0.0, 7.0]);
+
+        // Moved: the drawing stays as thick, the text box gets no border.
+        let down = |a: &AnnotInfo| PdfBox { bottom: a.rect.bottom - 200.0, top: a.rect.top - 200.0, ..a.rect };
+        let stroke = pixels(&engine, 0, pdf_box(120.0, 680.0, 180.0, 720.0), BLUE);
+        for i in [0, 2] {
+            change(&engine, list[i].index, AnnotChange { rect: Some(down(&list[i])), ..Default::default() });
+        }
+        let moved = annots_now(&engine, 1, 0);
+        assert_eq!((moved[0].width, moved[2].width), (12.0, 0.0));
+        let now = pixels(&engine, 1, pdf_box(120.0, 480.0, 180.0, 520.0), BLUE);
+        assert!(now.abs_diff(stroke) <= stroke / 5, "stroke as thick as before: {now} vs {stroke}");
+        assert_eq!(pixels(&engine, 1, pdf_box(95.0, 195.0, 205.0, 245.0), BLUE), 0, "no border appeared");
+
+        // The width can be changed, and undone.
+        let side = pdf_box(295.0, 630.0, 330.0, 670.0);
+        let thick = pixels(&engine, 1, side, BLUE);
+        change(&engine, list[1].index, AnnotChange { width: Some(2.0), ..Default::default() });
+        assert_eq!(annots_now(&engine, 1, 0)[1].width, 2.0);
+        let thin = pixels(&engine, 2, side, BLUE);
+        assert!(thin * 3 < thick, "thinner: {thin} vs {thick}");
+        engine.send(Request::Undo { doc: 1 });
+        assert_eq!(annots_now(&engine, 1, 0)[1].width, 10.0);
+        let back = pixels(&engine, 3, side, BLUE);
+        assert!(back.abs_diff(thick) <= thick / 5, "as before: {back} vs {thick}");
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn a_stamp_that_cannot_be_copied_whole_stays_when_dragged_to_another_page() {
+        use lopdf::{Stream, dictionary};
+        let path = annotated_pdf("mixed-stamp", |doc| {
+            let image = doc.add_object(Stream::new(
+                dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 1, "Height" => 1,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8 },
+                vec![255, 0, 0],
+            ));
+            // A logo with a blue frame drawn next to it.
+            let form = dictionary! { "Type" => "XObject", "Subtype" => "Form",
+            "BBox" => vec![100.into(), 600.into(), 300.into(), 700.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => image } } };
+            let ops = "q 50 0 0 50 100 600 cm /Im0 Do Q 0 0 1 rg 200 600 100 100 re f";
+            let ap = doc.add_object(Stream::new(form, ops.as_bytes().to_vec()));
+            let more = dictionary! { "AP" => dictionary! { "N" => ap } };
+            vec![foreign_annot(doc, "Stamp", [100, 600, 300, 700], "", more)]
+        });
+        let (_serial, engine) = start();
+        open(&engine, 1, path.clone());
+        let stamp = annots_now(&engine, 1, 0)[0].clone();
+        let area = pdf_box(200.0, 600.0, 300.0, 700.0);
+        let blue = pixels(&engine, 0, area, BLUE);
+        assert!(blue > 1000);
+        let rect = pdf_box(50.0, 100.0, 250.0, 200.0);
+        engine.send(Request::MoveAnnotToPage { doc: 1, page: 0, index: stamp.index, to_page: 1, rect });
+        assert_eq!(annots_now(&engine, 1, 0).len(), 1, "still there");
+        assert_eq!(pixels(&engine, 1, area, BLUE), blue, "with everything drawn in it");
+        assert!(annots_now(&engine, 1, 1).is_empty());
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn changed_comments_replace_the_rich_text_other_applications_show() {
+        use lopdf::{Object, dictionary};
+        let path = annotated_pdf("rich-comment", |doc| {
+            let rc = "<?xml version=\"1.0\"?><body xmlns=\"http://www.w3.org/1999/xhtml\"><p>Old text</p></body>";
+            vec![foreign_annot(
+                doc,
+                "Square",
+                [100, 600, 200, 700],
+                "",
+                dictionary! { "Contents" => Object::string_literal("Old text"), "RC" => Object::string_literal(rc) },
+            )]
+        });
+        let (_serial, engine) = start();
+        open(&engine, 1, path.clone());
+        let index = annots_now(&engine, 1, 0)[0].index;
+        change(&engine, index, AnnotChange { contents: Some("New & better".into()), ..Default::default() });
+        let _ = annots_now(&engine, 1, 0);
+        let saved_rc = |name: &str| {
+            let doc = lopdf::Document::load_mem(&save_bytes(&engine, 1, name)).unwrap();
+            let rc = doc.objects.values().filter_map(|o| o.as_dict().ok()).find_map(|d| d.get(b"RC").ok().cloned());
+            let rc = lopdf::decode_text_string(&rc.expect("rich text")).unwrap();
+            RichText::parse_xhtml(&rc, CharStyle::default(), Align::Left).expect("rich text").text()
+        };
+        assert_eq!(saved_rc("rich-comment-new"), "New & better");
+        engine.send(Request::Undo { doc: 1 });
+        assert_eq!(annots_now(&engine, 1, 0)[0].contents, "Old text");
+        assert_eq!(saved_rc("rich-comment-undone"), "Old text");
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn text_boxes_of_other_applications_keep_their_line_breaks_and_alignment() {
+        use lopdf::{Object, dictionary};
+        let path = annotated_pdf("box-lines", |doc| {
+            let da = || Object::string_literal("0 0 0 rg /Helv 12 Tf");
+            // PDF strings end lines with a carriage return (PDF 32000-1, 12.7.4.3).
+            let plain = foreign_annot(
+                doc,
+                "FreeText",
+                [100, 600, 200, 700],
+                "",
+                dictionary! { "DA" => da(), "Q" => 1, "Contents" => Object::string_literal("One\rTwo\r\nThree") },
+            );
+            let rich = foreign_annot(
+                doc,
+                "FreeText",
+                [300, 600, 400, 700],
+                "",
+                dictionary! { "DA" => da(), "Contents" => Object::string_literal("Hi"),
+                "DS" => Object::string_literal("font: Helvetica 12pt; text-align:right; color:#000000"),
+                "RC" => Object::string_literal("<body><p>Hi</p></body>") },
+            );
+            let note = foreign_annot(
+                doc,
+                "Text",
+                [300, 300, 320, 320],
+                "",
+                dictionary! { "Contents" => Object::string_literal("A\rB") },
+            );
+            vec![plain, rich, note]
+        });
+        let (_serial, engine) = start();
+        open(&engine, 1, path.clone());
+        let list = annots_now(&engine, 1, 0);
+        let rich = |i: usize| list[i].rich.clone().unwrap();
+        assert_eq!(rich(0).text(), "One\nTwo\nThree");
+        assert_eq!(rich(0).align, Align::Center, "/Q");
+        assert_eq!(rich(1).align, Align::Right, "/DS");
+        assert_eq!(list[2].contents, "A\nB");
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn undo_shrinks_a_text_box_that_grew_with_its_text() {
+        let (_serial, engine) = start();
+        open(&engine, 1, sample());
+        let mut a = NewAnnot::new(AnnotKind::FreeText, pdf_box(100.0, 600.0, 300.0, 640.0), [0, 0, 0]);
+        a.contents = "A few words that fit on one line".into();
+        let index = add(&engine, 1, a);
+        let rect = |engine: &Engine| page_annots(engine, 1, 0).into_iter().find(|a| a.index == index).unwrap().rect;
+        let before = rect(&engine);
+        let long =
+            RichText::plain("Many lines\nof text\nthat need\nmuch more\nroom\nthan before", CharStyle::default());
+        let narrow = PdfBox { right: 140.0, ..before };
+        for c in [
+            AnnotChange { rich: Some(long), ..Default::default() },
+            AnnotChange { font_size: Some(40.0), ..Default::default() },
+            AnnotChange { rect: Some(narrow), ..Default::default() },
+        ] {
+            change(&engine, index, c.clone());
+            let grown = rect(&engine);
+            assert!(grown.bottom < before.bottom - 10.0, "{c:?}: {grown:?}");
+            engine.send(Request::Undo { doc: 1 });
+            let undone = rect(&engine);
+            assert!(
+                (undone.bottom - before.bottom).abs() < 0.1 && (undone.right - before.right).abs() < 0.1,
+                "{c:?}: {undone:?} vs {before:?}"
+            );
+            engine.send(Request::Redo { doc: 1 });
+            let redone = rect(&engine);
+            assert!((redone.bottom - grown.bottom).abs() < 0.1, "{redone:?} vs {grown:?}");
+            engine.send(Request::Undo { doc: 1 });
+        }
+    }
+
+    #[test]
+    fn pasting_on_a_smaller_page_stays_on_the_page() {
+        let path = annotated_pdf("paste", |_| Vec::new());
+        let (_serial, engine) = start();
+        open(&engine, 1, path.clone());
+        let index = add(&engine, 1, square(pdf_box(500.0, 750.0, 560.0, 800.0), [0, 0, 255]));
+        engine.send(Request::CopyAnnot { doc: 1, page: 0, index });
+        engine.send(Request::PasteAnnot { doc: 1, page: 1, at: None });
+        let r = annots_now(&engine, 1, 1)[0].rect;
+        assert!(r.left >= 0.0 && r.bottom >= 0.0 && r.right <= 300.0 && r.top <= 400.0, "visible: {r:?}");
+        assert!((r.right - r.left - 60.0).abs() < 0.1 && (r.top - r.bottom - 50.0).abs() < 0.1, "same size: {r:?}");
+        std::fs::remove_file(path).ok();
+    }
 }

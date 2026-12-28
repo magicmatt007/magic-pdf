@@ -37,6 +37,17 @@ impl Align {
             Align::Right => "right",
         }
     }
+
+    /// The text-align of a style string, if it has one.
+    pub fn from_css(css: &str) -> Option<Align> {
+        css.split(';').filter_map(|d| d.split_once(':')).find(|(k, _)| k.trim().eq_ignore_ascii_case("text-align")).map(
+            |(_, v)| match v.trim().to_ascii_lowercase().as_str() {
+                "center" => Align::Center,
+                "right" => Align::Right,
+                _ => Align::Left,
+            },
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -119,11 +130,11 @@ impl RichText {
         )
     }
 
-    /// Reads an /RC value. Styles not given fall back to `default`.
-    pub fn parse_xhtml(xhtml: &str, default: CharStyle) -> Option<RichText> {
+    /// Reads an /RC value. Styles and an alignment not given fall back to `default` and
+    /// `align`.
+    pub fn parse_xhtml(xhtml: &str, default: CharStyle, mut align: Align) -> Option<RichText> {
         let mut stack: Vec<CharStyle> = vec![default];
         let mut chars: Vec<(char, CharStyle)> = Vec::new();
-        let mut align = Align::Left;
         let mut paragraphs = 0;
         // A paragraph break waiting for the next text (it takes that text's style).
         let mut pending_break = false;
@@ -182,7 +193,10 @@ impl RichText {
                 }
             } else {
                 let end = rest.find('<').unwrap_or(rest.len());
-                let text = unescape(&rest[..end]);
+                // Line ends in the source are spaces; a line end written as a character
+                // reference (Acrobat: "&#13;") is a line break in the text.
+                let text = unescape(&rest[..end].replace('\r', "").replace('\n', " "));
+                let text = text.replace("\r\n", "\n").replace('\r', "\n");
                 rest = &rest[end..];
                 // Whitespace between block tags is formatting, not text.
                 if stack.len() <= 2 && text.trim().is_empty() {
@@ -192,7 +206,7 @@ impl RichText {
                 if std::mem::take(&mut pending_break) {
                     chars.push(('\n', style));
                 }
-                chars.extend(text.chars().filter(|c| *c != '\r').map(|c| (if c == '\n' { ' ' } else { c }, style)));
+                chars.extend(text.chars().map(|c| (c, style)));
             }
         }
         if pending_break {
@@ -331,13 +345,7 @@ fn apply_css(style: &mut CharStyle, align: &mut Align, css: &str) {
                 style.underline = value.contains("underline");
                 style.strike = value.contains("line-through");
             }
-            "text-align" => {
-                *align = match value.as_str() {
-                    "center" => Align::Center,
-                    "right" => Align::Right,
-                    _ => Align::Left,
-                }
-            }
+            "text-align" => *align = Align::from_css(decl).unwrap_or_default(),
             "font" => {
                 for tok in value.split_whitespace() {
                     match tok {
@@ -378,7 +386,7 @@ mod tests {
             ],
             align: Align::Center,
         };
-        let back = RichText::parse_xhtml(&rich.to_xhtml(), CharStyle::default()).unwrap();
+        let back = RichText::parse_xhtml(&rich.to_xhtml(), CharStyle::default(), Align::Left).unwrap();
         assert_eq!(back, rich);
         assert_eq!(back.text(), "Hello bold & <red>\nПривет");
     }
@@ -388,7 +396,7 @@ mod tests {
         let rc = r#"<?xml version="1.0"?><body xmlns="http://www.w3.org/1999/xhtml" style="font-size:10.0pt;text-align:right;color:#FF0000;font-weight:normal;font-style:normal;font-family:Helvetica">
 <p dir="ltr"><span style="font-weight:bold">Bold</span> plain <b><i>both</i></b>&#160;x</p>
 <p dir="ltr"><span style="text-decoration:word;color:rgb(0,0,255)">blue</span></p></body>"#;
-        let r = RichText::parse_xhtml(rc, CharStyle::default()).unwrap();
+        let r = RichText::parse_xhtml(rc, CharStyle::default(), Align::Left).unwrap();
         assert_eq!(r.text(), "Bold plain both\u{a0}x\nblue");
         assert_eq!(r.align, Align::Right);
         let chars = r.chars();
@@ -397,7 +405,14 @@ mod tests {
         let both = chars[11].1;
         assert!(both.bold && both.italic, "{both:?}");
         assert_eq!(chars.last().unwrap().1.color, [0, 0, 255]);
-        assert!(RichText::parse_xhtml("not rich text", CharStyle::default()).is_none());
+        assert!(RichText::parse_xhtml("not rich text", CharStyle::default(), Align::Left).is_none());
+    }
+
+    #[test]
+    fn line_ends_written_as_character_references_break_the_line() {
+        let rc = "<body><p>One&#13;Two&#xD;&#xA;Three\r\nfour</p></body>";
+        let r = RichText::parse_xhtml(rc, CharStyle::default(), Align::Left).unwrap();
+        assert_eq!(r.text(), "One\nTwo\nThree four");
     }
 
     #[test]
